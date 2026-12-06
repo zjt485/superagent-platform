@@ -4,11 +4,20 @@ import type { InboundEvent } from '../domain/message.js'
 import { ingestInboundEvent } from '../services/intake.js'
 import { hasWecomBot } from '../config.js'
 
+export interface WecomBotStatus {
+  configured: boolean
+  botName: string
+  wsConnected: boolean
+  lastConnectedAt: string | null
+  lastError: string | null
+}
+
 export interface WecomBotHandle {
   sender: {
     provider: 'wecom'
     send(input: { chatId: string; text: string }): Promise<{ messageId?: string }>
   }
+  getStatus(): WecomBotStatus
   stop(): Promise<void>
 }
 
@@ -83,9 +92,26 @@ export function startWecomBot(ctx: CoreContext): WecomBotHandle | null {
     },
   })
 
-  client.on('authenticated', () => ctx.log.info('wecom smart robot authenticated'))
-  client.on('disconnected', (reason) => ctx.log.warn({ reason }, 'wecom smart robot disconnected'))
-  client.on('error', (error) => ctx.log.error({ err: error }, 'wecom smart robot error'))
+  let wsConnected = false
+  let lastConnectedAt: string | null = null
+  let lastError: string | null = null
+
+  client.on('authenticated', () => {
+    wsConnected = true
+    lastConnectedAt = new Date().toISOString()
+    lastError = null
+    ctx.log.info('wecom smart robot authenticated')
+  })
+  client.on('disconnected', (reason) => {
+    wsConnected = false
+    lastError = typeof reason === 'string' ? reason : 'disconnected'
+    ctx.log.warn({ reason }, 'wecom smart robot disconnected')
+  })
+  client.on('error', (error) => {
+    wsConnected = false
+    lastError = error instanceof Error ? error.message : String(error)
+    ctx.log.error({ err: error }, 'wecom smart robot error')
+  })
 
   const handle = (frame: WsFrame): void => {
     void (async () => {
@@ -123,7 +149,17 @@ export function startWecomBot(ctx: CoreContext): WecomBotHandle | null {
         return { messageId: generateReqId('superagent') }
       },
     },
+    getStatus(): WecomBotStatus {
+      return {
+        configured: true,
+        botName: ctx.config.WECOM_BOT_NAME,
+        wsConnected,
+        lastConnectedAt,
+        lastError,
+      }
+    },
     async stop() {
+      wsConnected = false
       client.disconnect()
     },
   }

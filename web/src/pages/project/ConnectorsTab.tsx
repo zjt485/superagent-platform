@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import { api, ApiError, type ArtifactItem, type McpServer } from '../../api'
+import { api, ApiError, type ArtifactItem, type LocalFsInspectResult, type McpServer } from '../../api'
 import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, Icon, Modal, Spinner, useAsync, useToast } from '../../components'
+import { getDesktopBridge } from '../../desktop'
 import { relativeTime } from '../../format'
 import { canMaintain, isOwner, type ProjectTabProps } from './types'
 
@@ -18,8 +19,11 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
   const [error, setError] = useState<string | null>(null)
   const [localPath, setLocalPath] = useState('')
   const [localBranch, setLocalBranch] = useState('main')
+  const [inspectResult, setInspectResult] = useState<LocalFsInspectResult | null>(null)
+  const [initGitIfMissing, setInitGitIfMissing] = useState(true)
   const [bindingLocal, setBindingLocal] = useState(false)
   const [discoveringId, setDiscoveringId] = useState<string | null>(null)
+  const bridge = getDesktopBridge()
 
   const [createOpen, setCreateOpen] = useState(false)
   const [name, setName] = useState('')
@@ -34,6 +38,31 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
   const servers: McpServer[] = mcpState.data?.items ?? []
   const artifacts: ArtifactItem[] = artifactsState.data?.items ?? []
 
+  const inspectLocalPath = async (target: string) => {
+    const trimmed = target.trim()
+    if (!trimmed) {
+      setInspectResult(null)
+      return
+    }
+    setError(null)
+    try {
+      const info = await api.localFs.inspect(trimmed)
+      setInspectResult(info)
+      if (info.defaultBranch) setLocalBranch(info.defaultBranch)
+    } catch (cause) {
+      setInspectResult(null)
+      setError(cause instanceof ApiError ? cause.message : '目录检测失败')
+    }
+  }
+
+  const pickLocalFolder = async () => {
+    if (!bridge) return
+    const selected = await bridge.pickFolder()
+    if (!selected) return
+    setLocalPath(selected)
+    await inspectLocalPath(selected)
+  }
+
   const bindLocalRepo = async () => {
     if (!localPath.trim()) return
     setBindingLocal(true)
@@ -42,9 +71,11 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
       await api.repo.bindLocal(project.id, {
         path: localPath.trim(),
         defaultBranch: localBranch.trim() || 'main',
+        initGitIfMissing,
       })
       notify('已绑定本地 Git 仓库', 'success')
       setLocalPath('')
+      setInspectResult(null)
       refresh()
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : '绑定本地仓库失败')
@@ -146,24 +177,50 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
         )}
 
         {owner ? (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
-              className="input"
-              style={{ flex: 1, minWidth: 260 }}
-              value={localPath}
-              onChange={(e) => setLocalPath(e.target.value)}
-              placeholder="本地 Git 仓库绝对路径，如 /srv/repos/app 或 D:\code\app"
-            />
-            <input
-              className="input"
-              style={{ width: 120 }}
-              value={localBranch}
-              onChange={(e) => setLocalBranch(e.target.value)}
-              placeholder="main"
-            />
-            <Button size="sm" variant="primary" loading={bindingLocal} disabled={!localPath.trim()} onClick={bindLocalRepo}>
-              绑定本地仓库
-            </Button>
+          <div className="stack-sm">
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 260 }}
+                value={localPath}
+                onChange={(e) => setLocalPath(e.target.value)}
+                onBlur={() => localPath.trim() && void inspectLocalPath(localPath)}
+                placeholder="本地项目文件夹绝对路径，如 D:\code\app 或 /srv/repos/app"
+              />
+              {bridge ? (
+                <Button size="sm" variant="subtle" onClick={() => void pickLocalFolder()}>
+                  选择文件夹…
+                </Button>
+              ) : null}
+              <input
+                className="input"
+                style={{ width: 120 }}
+                value={localBranch}
+                onChange={(e) => setLocalBranch(e.target.value)}
+                placeholder="main"
+              />
+              <Button size="sm" variant="primary" loading={bindingLocal} disabled={!localPath.trim()} onClick={bindLocalRepo}>
+                绑定本地仓库
+              </Button>
+            </div>
+            {inspectResult ? (
+              <div className={`notice ${inspectResult.exists && inspectResult.isDirectory ? 'notice--info' : 'notice--danger'}`}>
+                {!inspectResult.exists || !inspectResult.isDirectory ? (
+                  <span>目录不存在或无法访问：{inspectResult.resolvedPath}</span>
+                ) : inspectResult.isGitRepo ? (
+                  <span>
+                    已识别 Git 仓库 · 当前分支 <code>{inspectResult.branch ?? '—'}</code>
+                    {inspectResult.githubFullName ? ` · Remote ${inspectResult.githubFullName}` : ''}
+                    {inspectResult.dirtyCount > 0 ? ` · 未提交变更 ${inspectResult.dirtyCount}` : ''}
+                  </span>
+                ) : (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input type="checkbox" checked={initGitIfMissing} onChange={(e) => setInitGitIfMissing(e.target.checked)} />
+                    <span>当前目录尚未初始化 Git，绑定时自动执行 <code>git init</code></span>
+                  </label>
+                )}
+              </div>
+            ) : null}
           </div>
         ) : null}
       </Card>

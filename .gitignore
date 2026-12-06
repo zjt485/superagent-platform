@@ -1,8 +1,11 @@
 node_modules/
 dist/
 server/public/
+desktop/release/
 .env
 .env.local
+*.pem
+WW_verify_*.txt
 data/
 workspaces/
 logs/

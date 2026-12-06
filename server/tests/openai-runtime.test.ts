@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { OpenAiTurnRuntime } from '../src/core/agent/openai.js'
+import { compactMessages, OpenAiTurnRuntime } from '../src/core/agent/openai.js'
+import { evaluateToolPolicy } from '../src/core/agent/gate.js'
 import type { ExecutorTurnPacket, MainTurnPacket, TurnRuntimeInput } from '../src/core/agent/types.js'
 
 const dirs: string[] = []
@@ -167,5 +168,69 @@ describe('OpenAI-compatible runtime', () => {
     dirs.push(dir)
     const { runtime: agent } = runtime([])
     await expect(agent.run(executorInput(dir, []))).rejects.toThrow('unexpected fetch')
+  })
+
+  it('supports glob_files, grep_files, line-ranged read_file, edit_file, and thought events', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'openai-runtime-'))
+    dirs.push(dir)
+    await mkdir(path.join(dir, 'src'), { recursive: true })
+    await writeFile(path.join(dir, 'src/app.ts'), ['line 1', 'const target = 1', 'const keep = 2', 'line 4'].join('\n'), 'utf8')
+    const events: Array<{ type: string; message?: string }> = []
+
+    const { runtime: agent, calls } = runtime([
+      completion('Locating target file first.', [
+        { id: 'c1', type: 'function', function: { name: 'glob_files', arguments: JSON.stringify({ pattern: 'src/*.ts' }) } },
+        { id: 'c2', type: 'function', function: { name: 'grep_files', arguments: JSON.stringify({ pattern: 'target' }) } },
+        { id: 'c3', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'src/app.ts', start_line: 2, end_line: 3 }) } },
+        { id: 'c4', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'src/app.ts', target: 'const target = 1', replacement: 'const target = 42' }) } },
+      ]),
+      completion(JSON.stringify({ status: 'ready', summary: 'edited src/app.ts' })),
+    ])
+
+    const result = await agent.run(executorInput(dir, events))
+    expect(result.output).toEqual({ status: 'ready', summary: 'edited src/app.ts' })
+    expect(await readFile(path.join(dir, 'src/app.ts'), 'utf8')).toContain('const target = 42')
+    expect(events.some((e) => e.type === 'thought' && e.message?.includes('Locating target file'))).toBe(true)
+
+    const toolMsgs = (calls[1]?.body.messages as { role: string; content: string }[]).filter((m) => m.role === 'tool').map((m) => m.content)
+    expect(toolMsgs.some((c) => c.includes('"src/app.ts"'))).toBe(true)
+    expect(toolMsgs.some((c) => c.includes('"line":2'))).toBe(true)
+    expect(toolMsgs.some((c) => c.includes('"start_line":2') && !c.includes('line 1'))).toBe(true)
+    expect(toolMsgs.some((c) => c.includes('"replacements":1'))).toBe(true)
+  })
+
+  it('applies per-bot modelConfig overrides and retries transient 429 errors', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'openai-runtime-'))
+    dirs.push(dir)
+    const { runtime: agent, calls } = runtime([
+      new Response('rate limited', { status: 429 }),
+      completion(JSON.stringify({ status: 'ready', summary: 'ok after retry' })),
+    ])
+    const input = executorInput(dir, [])
+    input.modelConfig = {
+      baseUrl: 'https://custom-bot-llm.example/v1',
+      model: 'custom-coder-model',
+      temperature: 0.3,
+    }
+    const result = await agent.run(input)
+    expect(result.output).toMatchObject({ status: 'ready', summary: 'ok after retry' })
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.url).toBe('https://custom-bot-llm.example/v1/chat/completions')
+    expect(calls[1]?.body.model).toBe('custom-coder-model')
+  })
+
+  it('compacts oversized older tool outputs while preserving recent turns and preserves backward-compat allowedTools', () => {
+    const big = 'x'.repeat(5000)
+    const msgs = Array.from({ length: 14 }, (_, i) => ({
+      role: (i === 0 ? 'system' : i === 1 ? 'user' : i % 2 === 0 ? 'assistant' : 'tool') as 'system' | 'user' | 'assistant' | 'tool',
+      content: i % 2 === 1 && i > 1 ? big : `msg-${i}`,
+    }))
+    const compacted = compactMessages(msgs, 10_000)
+    expect(compacted[3]?.content).toContain('[compacted tool output: 5000 chars]')
+    expect(compacted[13]?.content).toBe(big)
+
+    expect(evaluateToolPolicy({ allowedTools: ['read_file', 'write_file'] }, 'edit_file', {}).decision).toBe('allow')
+    expect(evaluateToolPolicy({ allowedTools: ['read_file'] }, 'grep_files', {}).decision).toBe('allow')
+    expect(evaluateToolPolicy({ allowedTools: ['read_file'] }, 'glob_files', {}).decision).toBe('allow')
   })
 })

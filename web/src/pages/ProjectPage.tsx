@@ -20,8 +20,8 @@ import { SettingsTab } from './project/SettingsTab'
 import { AuditTab } from './project/AuditTab'
 import { UsageTab } from './project/UsageTab'
 
-const PRIMARY_TABS = ['rooms', 'roster', 'inbox', 'routines', 'connectors'] as const
-const SECONDARY_TABS = ['overview', 'tickets', 'session', 'members', 'channel', 'repo', 'invites', 'settings', 'audit', 'usage'] as const
+const PRIMARY_TABS = ['overview', 'rooms', 'roster', 'inbox', 'routines', 'connectors'] as const
+const SECONDARY_TABS = ['tickets', 'session', 'members', 'channel', 'repo', 'invites', 'settings', 'audit', 'usage'] as const
 const TAB_KEYS = [...PRIMARY_TABS, ...SECONDARY_TABS] as const
 type TabKey = (typeof TAB_KEYS)[number]
 
@@ -133,7 +133,7 @@ export function ProjectPage() {
   const role = project.role
   const owner = isOwner(role)
   const tabParam = searchParams.get('tab')
-  const tab: TabKey = TAB_KEYS.includes(tabParam as TabKey) ? (tabParam as TabKey) : 'rooms'
+  const tab: TabKey = TAB_KEYS.includes(tabParam as TabKey) ? (tabParam as TabKey) : 'overview'
   const setTab = (next: string) => {
     const params = new URLSearchParams(searchParams)
     params.set('tab', next)

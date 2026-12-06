@@ -129,4 +129,57 @@ describe('core commands', () => {
     expect(result.action).toBe('ignored')
     expect(result.reason).toBe('insufficient_role')
   })
+
+  it('supports /help, /diff, and /merge commands cleanly', async () => {
+    const { projectId, channelId, ticket } = await seed('plan_review')
+
+    const help = await handleCoreCommand({
+      db: handle.db,
+      projectId,
+      channelId,
+      threadKey: 'thread-cmd',
+      role: 'viewer',
+      command: { name: 'help', arg: '', raw: '/help' },
+      at: new Date('2026-11-22T00:05:00Z'),
+    })
+    expect(help.action).toBe('command')
+    expect(help.reply).toContain('/diff')
+    expect(help.reply).toContain('/merge')
+
+    const diff = await handleCoreCommand({
+      db: handle.db,
+      projectId,
+      channelId,
+      threadKey: 'thread-cmd',
+      role: 'viewer',
+      command: { name: 'diff', arg: '', raw: '/diff' },
+      at: new Date('2026-11-22T00:05:30Z'),
+    })
+    expect(diff.action).toBe('command')
+    expect(diff.reply).toContain(ticket.shortName)
+
+    const viewerMerge = await handleCoreCommand({
+      db: handle.db,
+      projectId,
+      channelId,
+      threadKey: 'thread-cmd',
+      role: 'viewer',
+      command: { name: 'merge', arg: '', raw: '/merge' },
+      at: new Date('2026-11-22T00:06:00Z'),
+    })
+    expect(viewerMerge.action).toBe('ignored')
+    expect(viewerMerge.reason).toBe('insufficient_role')
+
+    const maintainerMerge = await handleCoreCommand({
+      db: handle.db,
+      projectId,
+      channelId,
+      threadKey: 'thread-cmd',
+      role: 'maintainer',
+      command: { name: 'merge', arg: '', raw: '/merge' },
+      at: new Date('2026-11-22T00:06:30Z'),
+    })
+    expect(maintainerMerge.action).toBe('command')
+    expect(maintainerMerge.reply).toBe('merge_unavailable')
+  })
 })

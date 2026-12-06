@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { McpServerRow } from '../../db/schema.js'
+import type { BotModelConfig, McpServerRow } from '../../db/schema.js'
 import { McpClient, mcpQualifiedToolName } from '../mcp/client.js'
 import type { TurnRuntime, TurnRuntimeInput, TurnRuntimeResult } from './types.js'
 import { buildApprovalPreview, evaluateToolPolicy } from './gate.js'
@@ -44,11 +44,33 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'Read a UTF-8 file inside the workspace.',
+      description: 'Read a UTF-8 file inside the workspace. Supports optional 1-indexed start_line and end_line.',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string', description: 'Workspace-relative file path' } },
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative file path' },
+          start_line: { type: 'number', description: 'Optional 1-indexed start line (inclusive)' },
+          end_line: { type: 'number', description: 'Optional 1-indexed end line (inclusive)' },
+        },
         required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Replace exact target text inside an existing UTF-8 workspace file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative file path' },
+          target: { type: 'string', description: 'Exact existing text to replace (must match whitespace)' },
+          replacement: { type: 'string', description: 'Replacement text' },
+          replace_all: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match' },
+        },
+        required: ['path', 'target', 'replacement'],
         additionalProperties: false,
       },
     },
@@ -65,6 +87,40 @@ const TOOL_DEFINITIONS = [
           content: { type: 'string', description: 'Full file content' },
         },
         required: ['path', 'content'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep_files',
+      description: 'Search text or regex across workspace files, returning relative file paths, line numbers, and matching lines.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Substring or regex pattern to search for' },
+          path: { type: 'string', description: 'Optional subdirectory or file relative to workspace, defaults to .' },
+          is_regex: { type: 'boolean', description: 'Treat pattern as a regular expression (defaults to false)' },
+          max_matches: { type: 'number', description: 'Maximum matches to return (default 40, max 80)' },
+        },
+        required: ['pattern'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'glob_files',
+      description: 'Find workspace files matching a glob pattern such as **/*.ts or src/**/*.tsx.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Glob pattern (*, **, ?), defaults to **/*' },
+          path: { type: 'string', description: 'Optional subdirectory relative to workspace, defaults to .' },
+          limit: { type: 'number', description: 'Maximum file paths to return (default 100, max 200)' },
+        },
         additionalProperties: false,
       },
     },
@@ -233,6 +289,124 @@ function buildToolCatalog(input: TurnRuntimeInput): {
 const MAX_FILE_BYTES = 200_000
 const MAX_TOOL_OUTPUT = 20_000
 const MAX_LIST_ENTRIES = 200
+const MAX_SEARCH_FILE_BYTES = 512 * 1024
+const COMPACT_CONTEXT_CHARS = 120_000
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.superagent', 'dist', '.agent-home', '.agent-tmp'])
+
+function normalizeRel(workspace: string, target: string): string {
+  const rel = path.relative(workspace, target).replace(/\\/g, '/')
+  return rel || '.'
+}
+
+function globToRegex(pattern: string): RegExp {
+  const normalized = pattern.trim().replace(/\\/g, '/').replace(/^\.\//, '') || '**/*'
+  let regex = '^'
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regex += '(?:.*/)?'
+          i += 2
+        } else {
+          regex += '.*'
+          i += 1
+        }
+      } else {
+        regex += '[^/]*'
+      }
+    } else if (ch === '?') {
+      regex += '[^/]'
+    } else if ('\\^$.|+()[]{}'.includes(ch!)) {
+      regex += `\\${ch}`
+    } else {
+      regex += ch
+    }
+  }
+  regex += '$'
+  return new RegExp(regex, 'i')
+}
+
+async function walkWorkspaceFiles(workspace: string, startTarget: string, maxFiles = 2000): Promise<string[]> {
+  const results: string[] = []
+  const st = await stat(startTarget).catch(() => null)
+  if (!st) return results
+  if (st.isFile()) return [startTarget]
+
+  const queue: string[] = [startTarget]
+  while (queue.length > 0 && results.length < maxFiles) {
+    const current = queue.shift()!
+    const entries = await readdir(current, { withFileTypes: true }).catch(() => [])
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (IGNORED_DIRS.has(entry.name)) continue
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        queue.push(full)
+      } else if (entry.isFile()) {
+        results.push(full)
+        if (results.length >= maxFiles) break
+      }
+    }
+  }
+  return results
+}
+
+interface EffectiveModelSettings {
+  baseUrl: string
+  apiKey: string
+  model: string
+  temperature: number
+  maxOutputTokens: number
+  maxSteps: number
+}
+
+function resolveModelSettings(defaults: OpenAiRuntimeOptions, override?: BotModelConfig): EffectiveModelSettings {
+  const apiKeyFromRef =
+    override?.apiKeyRef && process.env[override.apiKeyRef] ? String(process.env[override.apiKeyRef]).trim() : ''
+  return {
+    baseUrl: override?.baseUrl?.trim() || defaults.baseUrl,
+    apiKey: apiKeyFromRef || defaults.apiKey,
+    model: override?.model?.trim() || defaults.model,
+    temperature: override?.temperature ?? defaults.temperature,
+    maxOutputTokens: override?.maxOutputTokens ?? defaults.maxOutputTokens,
+    maxSteps: Math.max(1, Math.min(override?.maxSteps ?? defaults.maxSteps, 100)),
+  }
+}
+
+export function compactMessages(messages: ChatMessage[], maxTotalChars = COMPACT_CONTEXT_CHARS): ChatMessage[] {
+  const totalChars = messages.reduce((sum, msg) => sum + (msg.content?.length ?? 0), 0)
+  if (totalChars <= maxTotalChars || messages.length <= 10) return messages
+
+  const keepTailStart = Math.max(2, messages.length - 8)
+  return messages.map((msg, index) => {
+    if (index < 2 || index >= keepTailStart) return msg
+    if (msg.role === 'tool' && msg.content && msg.content.length > 1200) {
+      const head = msg.content.slice(0, 400)
+      const tail = msg.content.slice(-300)
+      return {
+        ...msg,
+        content: `[compacted tool output: ${msg.content.length} chars]\n${head}\n...\n${tail}`,
+      }
+    }
+    return msg
+  })
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new Error('aborted'))
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 function extractJson(content: string): JsonObject {
   let text = content.trim().replace(/^\uFEFF/, '')
@@ -286,6 +460,16 @@ function forbidCommand(command: string): void {
 function summaryFor(name: string, args: JsonObject): JsonObject {
   if (name === 'write_file') {
     return { path: args.path, bytes: typeof args.content === 'string' ? Buffer.byteLength(args.content) : 0 }
+  }
+  if (name === 'edit_file') {
+    return {
+      path: args.path,
+      targetLen: typeof args.target === 'string' ? args.target.length : 0,
+      replacementLen: typeof args.replacement === 'string' ? args.replacement.length : 0,
+    }
+  }
+  if (name === 'grep_files' || name === 'glob_files') {
+    return { pattern: args.pattern, ...(args.path ? { path: args.path } : {}) }
   }
   return { ...args, ...(typeof args.command === 'string' ? { command: args.command.slice(0, 500) } : {}) }
 }
@@ -347,6 +531,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
     signal: AbortSignal,
     account: (usage: ChatCompletion['usage']) => void,
   ): Promise<unknown> {
+    const settings = resolveModelSettings(this.options, input.modelConfig)
     const completion = await this.chat(
       [
         { role: 'system', content: input.prompt },
@@ -358,6 +543,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       ],
       undefined,
       signal,
+      settings,
     )
     account(completion.usage)
     const content = completion.choices?.[0]?.message?.content
@@ -411,14 +597,18 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       }
     }
 
+    const settings = resolveModelSettings(this.options, input.modelConfig)
     let pendingHandoff: { toBotSlug: string; summary: string; context: string; expectedOutput?: string } | null = null
-    for (let step = 0; step < this.options.maxSteps; step += 1) {
-      const completion = await this.chat(messages, tools, signal)
+    for (let step = 0; step < settings.maxSteps; step += 1) {
+      const completion = await this.chat(compactMessages(messages), tools, signal, settings)
       account(completion.usage)
       const message = completion.choices?.[0]?.message
       if (!message) throw new Error('model returned an empty Executor response')
       const toolCalls = message.tool_calls ?? []
       if (toolCalls.length > 0) {
+        if (typeof message.content === 'string' && message.content.trim()) {
+          await input.onEvent({ type: 'thought', message: message.content.trim().slice(0, 1000) })
+        }
         messages.push({ role: 'assistant', content: message.content ?? null, tool_calls: toolCalls })
         for (const call of toolCalls) {
           let parsedArgs: JsonObject = {}
@@ -519,35 +709,59 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       }
       return output
     }
-    throw new Error(`executor exceeded the tool step limit (${this.options.maxSteps})`)
+    throw new Error(`executor exceeded the tool step limit (${settings.maxSteps})`)
   }
 
-  private async chat(messages: ChatMessage[], tools: unknown, signal: AbortSignal): Promise<ChatCompletion> {
+  private async chat(
+    messages: ChatMessage[],
+    tools: unknown,
+    signal: AbortSignal,
+    settings: EffectiveModelSettings,
+  ): Promise<ChatCompletion> {
     const body = {
-      model: this.options.model,
+      model: settings.model,
       messages,
-      temperature: this.options.temperature,
-      max_tokens: this.options.maxOutputTokens,
+      temperature: settings.temperature,
+      max_tokens: settings.maxOutputTokens,
       ...(tools ? { tools, tool_choice: 'auto' } : {}),
     }
-    const response = await this.fetchImpl(this.endpoint(), {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${this.options.apiKey}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      signal,
-    })
-    if (!response.ok) {
-      const text = await response.text().catch(() => '')
-      throw new Error(`LLM request failed with HTTP ${response.status}: ${text.slice(0, 500)}`)
+    const maxAttempts = 3
+    let lastError: unknown
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const response = await this.fetchImpl(this.endpoint(settings.baseUrl), {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${settings.apiKey}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+          signal,
+        })
+        if (response.ok) {
+          return (await response.json()) as ChatCompletion
+        }
+        const text = await response.text().catch(() => '')
+        const retryable = [429, 500, 502, 503, 504].includes(response.status)
+        if (!retryable || attempt === maxAttempts - 1 || signal.aborted) {
+          throw new Error(`LLM request failed with HTTP ${response.status}: ${text.slice(0, 500)}`)
+        }
+        lastError = new Error(`HTTP ${response.status}`)
+      } catch (error) {
+        if (signal.aborted) throw error
+        const isTransient =
+          error instanceof TypeError ||
+          (error instanceof Error && /^HTTP (429|500|502|503|504)$/.test(error.message))
+        if (!isTransient || attempt === maxAttempts - 1) throw error
+        lastError = error
+      }
+      await sleepAbortable(1000 * 2 ** attempt, signal)
     }
-    return (await response.json()) as ChatCompletion
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
   }
 
-  private endpoint(): string {
-    const base = this.options.baseUrl.replace(/\/+$/, '')
+  private endpoint(baseUrl = this.options.baseUrl): string {
+    const base = baseUrl.replace(/\/+$/, '')
     return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
   }
 
@@ -574,11 +788,55 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       if (name === 'read_file') {
         const target = safeRelative(workspace, args.path)
         const content = await readFile(target, 'utf8')
-        output = JSON.stringify({ path: path.relative(workspace, target), content: content.slice(0, MAX_FILE_BYTES) })
+        const rel = normalizeRel(workspace, target)
+        const lines = content.split(/\r?\n/)
+        const hasRange = args.start_line !== undefined || args.end_line !== undefined
+        if (hasRange) {
+          const startLine = Math.max(1, Number(args.start_line ?? 1) || 1)
+          const endLine = Math.min(lines.length, Number(args.end_line ?? Math.min(lines.length, startLine + 249)) || startLine + 249)
+          const slice = lines.slice(startLine - 1, Math.max(startLine - 1, endLine)).join('\n')
+          output = JSON.stringify({
+            path: rel,
+            total_lines: lines.length,
+            start_line: startLine,
+            end_line: Math.max(startLine - 1, endLine),
+            content: slice.slice(0, MAX_FILE_BYTES),
+            truncated: Buffer.byteLength(slice) > MAX_FILE_BYTES,
+          })
+        } else {
+          output = JSON.stringify({
+            path: rel,
+            total_lines: lines.length,
+            content: content.slice(0, MAX_FILE_BYTES),
+            truncated: Buffer.byteLength(content) > MAX_FILE_BYTES,
+          })
+        }
+      } else if (name === 'edit_file') {
+        const target = safeRelative(workspace, args.path)
+        const relative = normalizeRel(workspace, target)
+        if (relative.split('/')[0] === '.git' || relative.split('/')[0] === '.superagent') {
+          throw new Error('editing .git or .superagent is not allowed')
+        }
+        const targetText = typeof args.target === 'string' ? args.target : ''
+        const replacement = typeof args.replacement === 'string' ? args.replacement : ''
+        if (!targetText) throw new Error('target must be a non-empty string')
+        const replaceAll = args.replace_all === true
+        const current = await readFile(target, 'utf8')
+        const occurrences = current.split(targetText).length - 1
+        if (occurrences === 0) {
+          throw new Error(`target text not found in ${relative}`)
+        }
+        if (occurrences > 1 && !replaceAll) {
+          throw new Error(`target matched ${occurrences} locations in ${relative}; provide more context or set replace_all: true`)
+        }
+        const nextContent = replaceAll ? current.split(targetText).join(replacement) : current.replace(targetText, replacement)
+        if (Buffer.byteLength(nextContent) > MAX_FILE_BYTES) throw new Error(`file is larger than ${MAX_FILE_BYTES} bytes`)
+        await writeFile(target, nextContent, 'utf8')
+        output = JSON.stringify({ path: relative, replacements: replaceAll ? occurrences : 1, bytes: Buffer.byteLength(nextContent) })
       } else if (name === 'write_file') {
         const target = safeRelative(workspace, args.path)
-        const relative = path.relative(workspace, target)
-        if (relative.split(path.sep)[0] === '.git' || relative.split(path.sep)[0] === '.superagent') {
+        const relative = normalizeRel(workspace, target)
+        if (relative.split('/')[0] === '.git' || relative.split('/')[0] === '.superagent') {
           throw new Error('writing .git or .superagent is not allowed')
         }
         const content = typeof args.content === 'string' ? args.content : ''
@@ -586,14 +844,74 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         await mkdir(path.dirname(target), { recursive: true })
         await writeFile(target, content, 'utf8')
         output = JSON.stringify({ path: relative, bytes: Buffer.byteLength(content) })
+      } else if (name === 'grep_files') {
+        const pattern = typeof args.pattern === 'string' ? args.pattern : ''
+        if (!pattern) throw new Error('pattern is required')
+        const isRegex = args.is_regex === true
+        const regex = isRegex ? new RegExp(pattern, 'g') : null
+        const maxMatches = Math.min(Math.max(Number(args.max_matches ?? 40) || 40, 1), 80)
+        const rootTarget = safeRelative(workspace, args.path ?? '.')
+        const files = await walkWorkspaceFiles(workspace, rootTarget)
+        const matches: Array<{ path: string; line: number; text: string }> = []
+        let truncated = false
+        for (const file of files) {
+          if (matches.length >= maxMatches) {
+            truncated = true
+            break
+          }
+          const info = await stat(file).catch(() => null)
+          if (!info || info.size > MAX_SEARCH_FILE_BYTES) continue
+          const buf = await readFile(file).catch(() => null)
+          if (!buf || buf.includes(0)) continue
+          const lines = buf.toString('utf8').split(/\r?\n/)
+          const rel = normalizeRel(workspace, file)
+          for (let i = 0; i < lines.length; i += 1) {
+            const lineText = lines[i]!
+            let hit = false
+            if (regex) {
+              regex.lastIndex = 0
+              hit = regex.test(lineText)
+            } else {
+              hit = lineText.includes(pattern)
+            }
+            if (hit) {
+              matches.push({ path: rel, line: i + 1, text: lineText.slice(0, 300) })
+              if (matches.length >= maxMatches) {
+                truncated = true
+                break
+              }
+            }
+          }
+        }
+        output = JSON.stringify({ pattern, matches, truncated })
+      } else if (name === 'glob_files') {
+        const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : '**/*'
+        const limit = Math.min(Math.max(Number(args.limit ?? 100) || 100, 1), 200)
+        const rootTarget = safeRelative(workspace, args.path ?? '.')
+        const matcher = globToRegex(pattern)
+        const files = await walkWorkspaceFiles(workspace, rootTarget, 4000)
+        const matched: string[] = []
+        let truncated = false
+        for (const file of files) {
+          const rel = path.relative(rootTarget, file).replace(/\\/g, '/')
+          const wsRel = normalizeRel(workspace, file)
+          if (matcher.test(rel) || matcher.test(wsRel)) {
+            matched.push(wsRel)
+            if (matched.length >= limit) {
+              truncated = true
+              break
+            }
+          }
+        }
+        output = JSON.stringify({ path: normalizeRel(workspace, rootTarget), pattern, files: matched, truncated })
       } else if (name === 'list_files') {
         const target = safeRelative(workspace, args.path ?? '.')
         const entries = await readdir(target, { withFileTypes: true })
         const visible = entries
-          .filter((entry) => !['.git', 'node_modules', '.superagent', 'dist', '.agent-home', '.agent-tmp'].includes(entry.name))
+          .filter((entry) => !IGNORED_DIRS.has(entry.name))
           .slice(0, MAX_LIST_ENTRIES)
           .map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' }))
-        output = JSON.stringify({ path: path.relative(workspace, target) || '.', entries: visible })
+        output = JSON.stringify({ path: normalizeRel(workspace, target), entries: visible })
       } else if (name === 'run_command') {
         const command = typeof args.command === 'string' ? args.command.trim() : ''
         if (!command) throw new Error('command is required')

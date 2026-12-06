@@ -26,18 +26,33 @@ export interface PullRequestResult {
   url: string
 }
 
+export interface MergePullRequestInput {
+  installationId: string
+  owner: string
+  name: string
+  pullNumber: number
+  mergeMethod?: 'merge' | 'squash' | 'rebase'
+  commitTitle?: string
+}
+
+export interface MergePullRequestResult {
+  merged: boolean
+  sha?: string
+  message: string
+}
+
 /**
- * GitHub App port (§7.2): installation-scoped, short-lived tokens, one repo per
- * project. The mock implementation keeps the whole pipeline demonstrable
- * without credentials.
+ * GitHub port (§7.2): supports GitHub App (installation-scoped tokens),
+ * Personal Access Token (self-hosted home PC), or deterministic mock mode.
  */
 export interface GitHubPort {
-  mode: 'app' | 'mock'
+  mode: 'app' | 'pat' | 'mock'
   installationRepos(installationId: string): Promise<RepoInfo[]>
   installationAccount(installationId: string): Promise<InstallationAccount>
   repoInfo(installationId: string, owner: string, name: string): Promise<RepoInfo>
   installationToken(installationId: string): Promise<string>
   createPullRequest(input: PullRequestInput): Promise<PullRequestResult>
+  mergePullRequest(input: MergePullRequestInput): Promise<MergePullRequestResult>
   remoteUrl(fullName: string): string
   installUrl(state: string): string
 }

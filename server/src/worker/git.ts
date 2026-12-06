@@ -122,3 +122,74 @@ function redact(value: string): string {
     .replace(/x-access-token:[^@\s]+/g, 'x-access-token:[redacted]')
     .slice(0, 2000)
 }
+
+/** Read git diff stat and unified diff against baseBranch (capped for UI/IM display). */
+export async function readGitDiff(
+  worktreeDir: string,
+  baseBranch = 'main',
+): Promise<{ diffStat: string; diff: string; headCommit: string | null }> {
+  const exec = async (args: string[]) =>
+    run('git', args, { cwd: worktreeDir, maxBuffer: 8 * 1024 * 1024, windowsHide: true })
+  const headCommit = await exec(['rev-parse', '--short', 'HEAD'])
+    .then((r) => r.stdout.trim() || null)
+    .catch(() => null)
+  const baseCandidates = [`origin/${baseBranch}`, baseBranch, 'HEAD~1']
+  let baseRef: string | null = null
+  for (const candidate of baseCandidates) {
+    const ok = await exec(['rev-parse', '--verify', candidate])
+      .then(() => true)
+      .catch(() => false)
+    if (ok) {
+      baseRef = candidate
+      break
+    }
+  }
+  if (!baseRef) {
+    const stat = await exec(['show', '--stat', '--oneline', '-1']).then((r) => r.stdout).catch(() => '')
+    const diff = await exec(['show', '--no-color', '-1']).then((r) => r.stdout).catch(() => '')
+    return { diffStat: stat.slice(0, 4000), diff: diff.slice(0, 32_000), headCommit }
+  }
+  const [statRes, diffRes] = await Promise.all([
+    exec(['diff', '--stat', `${baseRef}...HEAD`]).catch(() => ({ stdout: '' })),
+    exec(['diff', '--no-color', `${baseRef}...HEAD`]).catch(() => ({ stdout: '' })),
+  ])
+  return {
+    diffStat: statRes.stdout.slice(0, 4000),
+    diff: diffRes.stdout.slice(0, 32_000),
+    headCommit,
+  }
+}
+
+/** Merge a completed agent branch (from worktreeDir if provided) into targetBranch inside a bound local repository. */
+export async function mergeLocalRepoBranch(input: {
+  repoDir: string
+  branch: string
+  targetBranch: string
+  worktreeDir?: string | null
+}): Promise<{ sha: string; message: string }> {
+  const exec = async (args: string[]) => {
+    try {
+      return await run('git', args, { cwd: input.repoDir, maxBuffer: 8 * 1024 * 1024, windowsHide: true })
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new Error(`git ${args[0] ?? ''} failed: ${redact(msg)}`)
+    }
+  }
+  const status = await exec(['status', '--porcelain'])
+  if (status.stdout.trim()) {
+    throw new Error('本地项目文件夹存在未提交改动，请先暂存或提交后再合并')
+  }
+  if (input.worktreeDir) {
+    await exec(['fetch', input.worktreeDir, `${input.branch}:refs/heads/${input.branch}`]).catch(() => {})
+  }
+  const branchOk = await exec(['rev-parse', '--verify', `refs/heads/${input.branch}`])
+    .then(() => true)
+    .catch(() => false)
+  if (!branchOk) {
+    throw new Error(`本地仓库未找到分支 ${input.branch}`)
+  }
+  await exec(['checkout', input.targetBranch])
+  await exec(['merge', '--no-ff', input.branch, '-m', `Merge ${input.branch} into ${input.targetBranch}`])
+  const head = await exec(['rev-parse', '--short', 'HEAD'])
+  return { sha: head.stdout.trim(), message: `已将 ${input.branch} 合并到本地 ${input.targetBranch}` }
+}

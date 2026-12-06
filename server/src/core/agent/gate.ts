@@ -57,7 +57,16 @@ export function evaluateToolPolicy(
   }
 
   if (policy?.allowedTools && policy.allowedTools.length > 0 && !isMcpTool(canonical)) {
-    if (!policy.allowedTools.includes(toolName)) {
+    const allowed = new Set(policy.allowedTools)
+    // Preserve backward compatibility for bots created before edit_file / grep_files / glob_files existed.
+    if (allowed.has('read_file') || allowed.has('list_files')) {
+      allowed.add('grep_files')
+      allowed.add('glob_files')
+    }
+    if (allowed.has('write_file')) {
+      allowed.add('edit_file')
+    }
+    if (!allowed.has(toolName)) {
       return { decision: 'deny', riskLevel: 'medium', reason: `该 Bot 未授权使用工具 ${toolName}` }
     }
   }

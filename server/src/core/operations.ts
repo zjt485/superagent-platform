@@ -1,17 +1,20 @@
 import { and, eq, inArray } from 'drizzle-orm'
 
 import type { Deps } from '../services/deps.js'
+import type { GitHubPort } from '../domain/github.js'
 import type { QueuePort } from '../domain/queue.js'
 import { newId } from '../domain/ids.js'
 import { parsePolicy } from '../domain/policy.js'
 import { audit } from '../services/audit.js'
 import { notifications } from '../services/notifications.js'
 import { tokensUsedToday } from '../services/usage.js'
-import { conflict, notFound } from '../errors.js'
+import { badRequest, conflict, notFound } from '../errors.js'
+import { mergeLocalRepoBranch, readGitDiff } from '../worker/git.js'
 import {
   approvals,
   mandates,
   projects,
+  repos,
   sessionTurns,
   ticketSubscriptions,
   tickets,
@@ -32,6 +35,7 @@ import { insertTurn, nextTurnSeq } from './store/turns.js'
 
 export interface CoreContext extends Deps {
   queue: QueuePort
+  github?: GitHubPort
 }
 
 export interface CreateConsoleTicketInput {
@@ -408,6 +412,123 @@ export async function markTicketClosed(ctx: CoreContext, ticketId: string, prUrl
       updatedAt: at,
     })
     .where(eq(tickets.id, ticket.id))
+}
+
+export function parsePrNumberFromUrl(prUrl: string | null | undefined): number | null {
+  if (!prUrl) return null
+  const match = /\/pull\/(\d+)(?:[/?#]|$)/.exec(prUrl.trim())
+  return match?.[1] ? Number(match[1]) : null
+}
+
+/** Read git diff stat & unified diff for a ticket's worktree. */
+export async function getTicketDiff(
+  deps: Deps,
+  projectId: string,
+  ticketId: string,
+): Promise<{
+  ticketId: string
+  branch: string | null
+  prUrl: string | null
+  diffStat: string
+  diff: string
+  headCommit: string | null
+}> {
+  const [ticket] = await deps.db
+    .select()
+    .from(tickets)
+    .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
+  if (!ticket) throw notFound('工单不存在')
+  const [repo] = await deps.db.select().from(repos).where(eq(repos.projectId, projectId))
+  if (!ticket.worktreePath) {
+    return {
+      ticketId: ticket.id,
+      branch: ticket.branch,
+      prUrl: ticket.prUrl,
+      diffStat: '',
+      diff: '',
+      headCommit: null,
+    }
+  }
+  const result = await readGitDiff(ticket.worktreePath, repo?.defaultBranch ?? 'main').catch(() => ({
+    diffStat: '',
+    diff: '',
+    headCommit: null,
+  }))
+  return {
+    ticketId: ticket.id,
+    branch: ticket.branch,
+    prUrl: ticket.prUrl,
+    ...result,
+  }
+}
+
+/** Merge a ticket's GitHub PR or local repository branch and mark the ticket done. */
+export async function mergeTicketDelivery(
+  ctx: CoreContext,
+  projectId: string,
+  ticketId: string,
+  actor: { id: string; name: string },
+  options: { mergeMethod?: 'merge' | 'squash' | 'rebase' } = {},
+): Promise<{ ticket: TicketRow; message: string; sha?: string }> {
+  const [ticket] = await ctx.db
+    .select()
+    .from(tickets)
+    .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
+  if (!ticket) throw notFound('工单不存在')
+  if (ticket.stage === 'done') {
+    return { ticket, message: `工单 ${ticket.shortName ?? ticket.id} 已完成。` }
+  }
+
+  const [repo] = await ctx.db.select().from(repos).where(eq(repos.projectId, projectId))
+  if (!repo) throw conflict('当前项目未绑定仓库或本地项目目录，无法合并')
+
+  let message: string
+  let sha: string | undefined
+
+  if (repo.provider === 'local') {
+    if (!ticket.branch) throw conflict('工单尚未生成代码分支')
+    try {
+      const merged = await mergeLocalRepoBranch({
+        repoDir: repo.fullName,
+        branch: ticket.branch,
+        targetBranch: repo.defaultBranch,
+        worktreeDir: ticket.worktreePath,
+      })
+      sha = merged.sha
+      message = merged.message
+    } catch (error) {
+      throw badRequest(error instanceof Error ? error.message : String(error))
+    }
+  } else {
+    const pullNumber = parsePrNumberFromUrl(ticket.prUrl)
+    if (!pullNumber) throw conflict('工单尚未创建可合并的 Pull Request')
+    if (!ctx.github) throw conflict('GitHub 客户端不可用')
+    const [owner, name] = repo.fullName.split('/')
+    if (!owner || !name) throw badRequest(`无效仓库标识：${repo.fullName}`)
+    const merged = await ctx.github.mergePullRequest({
+      installationId: repo.installationId,
+      owner,
+      name,
+      pullNumber,
+      mergeMethod: options.mergeMethod ?? 'squash',
+      commitTitle: `${ticket.title} (#${pullNumber})`,
+    })
+    if (!merged.merged) throw conflict(`合并未完成：${merged.message}`)
+    sha = merged.sha
+    message = `PR #${pullNumber} 已合并到 ${repo.defaultBranch}`
+  }
+
+  await markTicketMerged(ctx, ticket.id, ticket.prUrl)
+  const [updated] = await ctx.db.select().from(tickets).where(eq(tickets.id, ticket.id))
+  await audit(ctx, {
+    projectId,
+    actorId: actor.id,
+    actorLabel: actor.name,
+    action: 'ticket.merged',
+    target: `ticket:${ticket.id}`,
+    metadata: { prUrl: ticket.prUrl, branch: ticket.branch, sha: sha ?? null, mergeMethod: options.mergeMethod ?? 'squash' },
+  })
+  return { ticket: updated ?? ticket, message, ...(sha ? { sha } : {}) }
 }
 
 /** Notify open tickets of a project policy update via a `policy` ticket input. */

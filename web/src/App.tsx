@@ -6,6 +6,7 @@ import { Icon, ToastProvider } from './components'
 import { ProjectsPage } from './pages/ProjectsPage'
 import { ProjectPage } from './pages/ProjectPage'
 import { TicketPage } from './pages/TicketPage'
+import { DesktopSettingsPage } from './pages/DesktopSettingsPage'
 import { LoginPage } from './pages/LoginPage'
 import { InvitePage } from './pages/InvitePage'
 import { WecomJoinPage } from './pages/WecomJoinPage'
@@ -67,7 +68,16 @@ function Shell() {
           </div>
         </div>
         <nav className="sidebar__nav" aria-label="项目导航">
-          <div className="nav-section">项目</div>
+          <div className="nav-section">工作台</div>
+          <NavLink to="/" end className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}>
+            <Icon name="home" size={14} />
+            <span className="nav-link__name">全局工作台</span>
+          </NavLink>
+          <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}>
+            <Icon name="plug" size={14} />
+            <span className="nav-link__name">桌面与通道设置</span>
+          </NavLink>
+          <div className="nav-section" style={{ marginTop: 10 }}>项目</div>
           {projects.length === 0 ? <div className="nav-empty">还没有项目。创建第一个项目并绑定仓库。</div> : null}
           {projects.map((project) => (
             <NavLink
@@ -126,6 +136,7 @@ function Shell() {
         <main className="content">
           <Routes>
             <Route index element={<ProjectsPage />} />
+            <Route path="settings" element={<DesktopSettingsPage />} />
             <Route path="projects/:projectId" element={<ProjectPage />} />
             <Route path="projects/:projectId/tickets/:ticketId" element={<TicketPage />} />
             <Route path="*" element={<NotFoundPage />} />

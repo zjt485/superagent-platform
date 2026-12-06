@@ -12,8 +12,204 @@ export interface SessionInfo {
   publicBaseUrl: string
   auth: {
     devLogin: boolean
+    desktopMode?: boolean
     oauth: { feishu: boolean; wecom: boolean }
   }
+}
+
+export interface LocalFsInspectResult {
+  exists: boolean
+  isDirectory: boolean
+  isGitRepo: boolean
+  name: string
+  resolvedPath: string
+  branch: string | null
+  defaultBranch: string | null
+  remoteUrl: string | null
+  githubFullName: string | null
+  dirtyCount: number
+}
+
+export interface DesktopSystemStatus {
+  desktopMode: boolean
+  uptimeSeconds: number
+  port: number
+  pgliteDir: string
+  workspacesDir: string
+  envFile: string
+  llm: {
+    runtime: string
+    router: string
+    baseUrl: string
+    model: string
+    configured: boolean
+  }
+  wecom: {
+    botConfigured: boolean
+    botName: string
+    wsConnected: boolean
+    lastConnectedAt: string | null
+    lastError: string | null
+    ownerUserId: string | null
+    appConfigured: boolean
+  }
+  github: {
+    mode: 'app' | 'pat' | 'mock'
+    configured: boolean
+    appSlug: string | null
+  }
+}
+
+export interface DesktopSettingsView {
+  envFile: string
+  AGENT_RUNTIME: 'fake' | 'command' | 'openai'
+  CORE_ROUTER: 'rule' | 'llm'
+  LLM_BASE_URL: string
+  LLM_MODEL: string
+  hasLlmApiKey: boolean
+  WECOM_BOT_NAME: string
+  WECOM_BOT_ID: string
+  WECOM_OWNER_USER_ID: string
+  hasWecomBotSecret: boolean
+  WECOM_CORP_ID: string
+  WECOM_AGENT_ID: string
+  hasWecomSecret: boolean
+  GITHUB_MODE: 'auto' | 'app' | 'pat' | 'mock'
+  GITHUB_APP_ID: string
+  GITHUB_APP_SLUG: string
+  GITHUB_APP_PRIVATE_KEY_PATH: string
+  hasGithubToken: boolean
+  hasGithubPrivateKey: boolean
+}
+
+export interface WorkbenchActiveWorker {
+  projectId: string
+  projectName: string
+  botId: string
+  slug: string
+  name: string
+  avatar: string | null
+  ticketId: string
+  ticketShortName: string | null
+  ticketTitle: string
+  stage: string
+  updatedAt: string
+}
+
+export interface WorkbenchPendingApproval {
+  id: string
+  projectId: string
+  projectName: string
+  ticketId: string
+  toolName: string
+  riskLevel: 'medium' | 'high'
+  title: string
+  botName: string | null
+  createdAt: string
+}
+
+export interface WorkbenchProjectProgress {
+  id: string
+  name: string
+  slug: string
+  description: string | null
+  status: ProjectStatus
+  role: MemberRole | null
+  repo: { provider: string; owner: string; name: string; fullName: string; defaultBranch: string } | null
+  channel: { provider: string; name: string | null; externalChatId: string } | null
+  botCount: number
+  tickets: {
+    total: number
+    done: number
+    running: number
+    review: number
+    queued: number
+    failed: number
+  }
+  completionRate: number
+  pendingApprovals: number
+  activeWorkers: WorkbenchActiveWorker[]
+  updatedAt: string
+}
+
+export interface WorkbenchSummary {
+  system: DesktopSystemStatus
+  totals: {
+    projects: number
+    activeProjects: number
+    totalTickets: number
+    doneTickets: number
+    runningTickets: number
+    reviewTickets: number
+    failedTickets: number
+    pendingApprovals: number
+    todayTokens: number
+  }
+  projects: WorkbenchProjectProgress[]
+  activeWorkers: WorkbenchActiveWorker[]
+  pendingApprovals: WorkbenchPendingApproval[]
+}
+
+export interface WorkerStatsItem {
+  bot: {
+    id: string
+    slug: string
+    name: string
+    roleTitle: string
+    avatar: string | null
+    status: string
+    sandboxState: string
+    model: string
+    lastActiveAt: string | null
+  }
+  stats: {
+    total: number
+    done: number
+    review: number
+    running: number
+    waitingApproval: number
+    failed: number
+    completionRate: number
+    turns: number
+    tokens: number
+    cost: number
+  }
+  activeTicket: {
+    id: string
+    shortName: string | null
+    title: string
+    stage: string
+    updatedAt: string
+  } | null
+  recentTickets: {
+    id: string
+    shortName: string | null
+    title: string
+    stage: string
+    prUrl: string | null
+    branch: string | null
+    updatedAt: string
+  }[]
+}
+
+export interface ProjectWorkersStats {
+  workers: WorkerStatsItem[]
+  unassignedCount: number
+}
+
+export interface TicketDiffResult {
+  ticketId: string
+  branch: string | null
+  prUrl: string | null
+  diffStat: string
+  diff: string
+  headCommit: string | null
+}
+
+export interface MergeTicketResult {
+  ticket: Ticket
+  message: string
+  sha?: string
 }
 
 export type ProjectStatus = 'draft' | 'active' | 'paused' | 'archived'
@@ -612,7 +808,42 @@ const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) })
 export const api = {
   session: () => request<SessionInfo>('/v1/session'),
   devLogin: (name: string) => request<{ user: User }>('/v1/auth/dev-login', { method: 'POST', ...json({ name }) }),
+  desktopAutoLogin: () => request<{ user: User }>('/v1/auth/desktop-auto', { method: 'POST', ...json({}) }),
   logout: () => request<{ ok: boolean }>('/v1/auth/logout', { method: 'POST' }),
+
+  workbench: {
+    summary: () => request<WorkbenchSummary>('/v1/workbench/summary'),
+    projectWorkersStats: (projectId: string) => request<ProjectWorkersStats>(`/v1/projects/${projectId}/workers-stats`),
+  },
+
+  desktop: {
+    status: () => request<DesktopSystemStatus>('/v1/desktop/status'),
+    settings: () => request<DesktopSettingsView>('/v1/desktop/settings'),
+    saveSettings: (body: Record<string, string | boolean>) =>
+      request<{ saved: boolean; requiresRestart: boolean; envFile: string; updatedKeys: string[] }>('/v1/desktop/settings', {
+        method: 'PUT',
+        ...json(body),
+      }),
+    testLlm: (body: { baseUrl?: string; model?: string; apiKey?: string } = {}) =>
+      request<{ ok: boolean; message: string; latencyMs?: number }>('/v1/desktop/test-llm', {
+        method: 'POST',
+        ...json(body),
+      }),
+    testWecom: (body: { botId?: string; secret?: string } = {}) =>
+      request<{ ok: boolean; message: string; latencyMs?: number }>('/v1/desktop/test-wecom', {
+        method: 'POST',
+        ...json(body),
+      }),
+    testGithub: (body: { token?: string } = {}) =>
+      request<{ ok: boolean; message: string; login?: string }>('/v1/desktop/test-github', {
+        method: 'POST',
+        ...json(body),
+      }),
+  },
+
+  localFs: {
+    inspect: (path: string) => request<LocalFsInspectResult>('/v1/local-fs/inspect', { method: 'POST', ...json({ path }) }),
+  },
 
   projects: {
     list: () => request<{ items: ProjectSummary[] }>('/v1/projects'),
@@ -648,6 +879,13 @@ export const api = {
       request<{ ticket: Ticket }>(`/v1/projects/${projectId}/tickets/${ticketId}/cancel`, { method: 'POST' }),
     retry: (projectId: string, ticketId: string) =>
       request<{ run: Run; ticket: Ticket }>(`/v1/projects/${projectId}/tickets/${ticketId}/retry`, { method: 'POST' }),
+    diff: (projectId: string, ticketId: string) =>
+      request<TicketDiffResult>(`/v1/projects/${projectId}/tickets/${ticketId}/diff`),
+    merge: (projectId: string, ticketId: string, mergeMethod?: 'merge' | 'squash' | 'rebase') =>
+      request<MergeTicketResult>(`/v1/projects/${projectId}/tickets/${ticketId}/merge`, {
+        method: 'POST',
+        ...json(mergeMethod ? { mergeMethod } : {}),
+      }),
   },
 
   runs: {
@@ -678,16 +916,16 @@ export const api = {
 
   repo: {
     get: (projectId: string) =>
-      request<{ repo: ProjectBundle['repo']; installations: { installationId: string; accountLogin: string | null; createdAt: string }[]; mode: 'app' | 'mock' }>(
+      request<{ repo: ProjectBundle['repo']; installations: { installationId: string; accountLogin: string | null; createdAt: string }[]; mode: 'app' | 'pat' | 'mock' }>(
         `/v1/projects/${projectId}/repo`,
       ),
     bind: (projectId: string, body: { installationId: string; owner: string; name: string; defaultBranch?: string }) =>
       request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${projectId}/repo`, { method: 'POST', ...json(body) }),
-    bindLocal: (projectId: string, body: { path: string; defaultBranch?: string }) =>
+    bindLocal: (projectId: string, body: { path: string; defaultBranch?: string; initGitIfMissing?: boolean }) =>
       request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${projectId}/local-repo`, { method: 'POST', ...json(body) }),
     unbind: (projectId: string) => request<null>(`/v1/projects/${projectId}/repo`, { method: 'DELETE' }),
     candidates: (projectId: string, installationId?: string) =>
-      request<{ items: RepoCandidate[]; mode: 'app' | 'mock' }>(
+      request<{ items: RepoCandidate[]; mode: 'app' | 'pat' | 'mock' }>(
         `/v1/projects/${projectId}/repo/candidates${installationId ? `?installationId=${encodeURIComponent(installationId)}` : ''}`,
       ),
     installUrl: (projectId: string) => `/v1/github/install/start?projectId=${encodeURIComponent(projectId)}`,

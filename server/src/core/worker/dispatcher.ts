@@ -501,6 +501,7 @@ export async function dispatchOnce(options: DispatcherOptions): Promise<boolean>
       transcriptPath,
       inputs: inputs.map((input) => input.text),
       model: turn.model ?? assignedBot?.modelConfig?.model ?? null,
+      ...(assignedBot?.modelConfig ? { modelConfig: assignedBot.modelConfig } : {}),
       prompt: built.prompt,
       packet: built.packet,
       ...(assignedBot?.toolPolicy ? { toolPolicy: assignedBot.toolPolicy } : {}),

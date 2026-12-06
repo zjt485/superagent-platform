@@ -86,7 +86,7 @@ export interface ApiOptions {
 
 export async function api(
   harness: Harness,
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
   url: string,
   options: ApiOptions = {},
 ): Promise<{ status: number; json: any; headers: Record<string, unknown>; body: string }> {

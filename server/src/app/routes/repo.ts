@@ -15,9 +15,30 @@ import { AppError, badRequest, conflict } from '../../errors.js'
 
 const run = promisify(execFile)
 
+/** Parse `owner/repo` from HTTPS or SSH GitHub remote URLs. */
+export function parseGithubFullName(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim()
+  const ssh = /^git@[^:]+:([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(trimmed)
+  if (ssh?.[1]) return ssh[1]
+  try {
+    const url = new URL(trimmed)
+    if (!/github\.com$/i.test(url.hostname)) return null
+    const parts = url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/')
+    if (parts.length >= 2 && parts[0] && parts[1]) return `${parts[0]}/${parts[1]}`
+  } catch {
+    return null
+  }
+  return null
+}
+
+const inspectLocalSchema = z.object({
+  path: z.string().trim().min(1).max(1000),
+})
+
 const localRepoSchema = z.object({
   path: z.string().trim().min(1).max(1000),
   defaultBranch: z.string().trim().min(1).max(100).optional(),
+  initGitIfMissing: z.boolean().optional(),
 })
 
 const bindRepoSchema = z.object({
@@ -43,7 +64,7 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
     const user = requireUser(request)
     const projectId = uuidParam(request)
     const body = parseBody(bindRepoSchema, request)
-    if (ctx.github.mode === 'app') {
+    if (ctx.github.mode === 'app' || ctx.github.mode === 'pat') {
       const info = await ctx.github.repoInfo(body.installationId, body.owner, body.name)
       await bindRepo(ctx, projectId, user, {
         installationId: body.installationId,
@@ -65,26 +86,112 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
     return { repo: repo ?? null }
   })
 
+  /** Inspect a local directory for Electron/Web local project binding. */
+  app.post('/v1/local-fs/inspect', async (request) => {
+    requireUser(request)
+    const body = parseBody(inspectLocalSchema, request)
+    if (!isAbsolute(body.path)) throw badRequest('本地仓库路径必须是绝对路径')
+    const resolvedPath = resolve(body.path)
+    const info = await stat(resolvedPath).catch(() => null)
+    if (info === null || !info.isDirectory()) {
+      return {
+        exists: false,
+        isDirectory: false,
+        isGitRepo: false,
+        name: basename(resolvedPath),
+        resolvedPath,
+        branch: null,
+        defaultBranch: 'main',
+        remoteUrl: null,
+        githubFullName: null,
+        dirtyCount: 0,
+      }
+    }
+    const isGitRepo = await run('git', ['-C', resolvedPath, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true })
+      .then((r) => r.stdout.trim() === 'true')
+      .catch(() => false)
+    if (!isGitRepo) {
+      return {
+        exists: true,
+        isDirectory: true,
+        isGitRepo: false,
+        name: basename(resolvedPath),
+        resolvedPath,
+        branch: null,
+        defaultBranch: 'main',
+        remoteUrl: null,
+        githubFullName: null,
+        dirtyCount: 0,
+      }
+    }
+    const [branchRes, remoteRes, statusRes] = await Promise.all([
+      run('git', ['-C', resolvedPath, 'rev-parse', '--abbrev-ref', 'HEAD'], { windowsHide: true }).catch(() => ({ stdout: 'main' })),
+      run('git', ['-C', resolvedPath, 'remote', 'get-url', 'origin'], { windowsHide: true }).catch(() => ({ stdout: '' })),
+      run('git', ['-C', resolvedPath, 'status', '--porcelain'], { windowsHide: true }).catch(() => ({ stdout: '' })),
+    ])
+    const branch = branchRes.stdout.trim() || 'main'
+    const remoteUrl = remoteRes.stdout.trim() || null
+    const dirtyCount = statusRes.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0).length
+    return {
+      exists: true,
+      isDirectory: true,
+      isGitRepo: true,
+      name: basename(resolvedPath),
+      resolvedPath,
+      branch,
+      defaultBranch: branch === 'HEAD' ? 'main' : branch,
+      remoteUrl,
+      githubFullName: remoteUrl ? parseGithubFullName(remoteUrl) : null,
+      dirtyCount,
+    }
+  })
+
   /** Bind a local directory instead of a GitHub repository. */
   app.post('/v1/projects/:id/local-repo', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
     const body = parseBody(localRepoSchema, request)
     if (!isAbsolute(body.path)) throw badRequest('本地仓库路径必须是绝对路径')
-    const path = resolve(body.path)
-    const info = await stat(path).catch(() => null)
+    const resolvedPath = resolve(body.path)
+    const info = await stat(resolvedPath).catch(() => null)
     if (info === null || !info.isDirectory()) throw badRequest('本地仓库目录不存在')
-    try {
-      await run('git', ['-C', path, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true })
-    } catch {
-      throw badRequest('目录不是 git 仓库')
+    let isGit = await run('git', ['-C', resolvedPath, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true })
+      .then(() => true)
+      .catch(() => false)
+    if (!isGit) {
+      if (!body.initGitIfMissing) throw badRequest('目录不是 git 仓库')
+      const defaultBranch = body.defaultBranch ?? 'main'
+      await run('git', ['-C', resolvedPath, 'init', '-b', defaultBranch], { windowsHide: true })
+      await run('git', ['-C', resolvedPath, 'add', '-A'], { windowsHide: true }).catch(() => {})
+      await run(
+        'git',
+        [
+          '-C',
+          resolvedPath,
+          '-c',
+          `user.name=${ctx.config.GIT_AUTHOR_NAME}`,
+          '-c',
+          `user.email=${ctx.config.GIT_AUTHOR_EMAIL}`,
+          'commit',
+          '--allow-empty',
+          '-m',
+          'chore: initialize repository for Superagent',
+        ],
+        { windowsHide: true },
+      )
+      isGit = true
     }
+    const detectedBranch =
+      body.defaultBranch ??
+      (await run('git', ['-C', resolvedPath, 'rev-parse', '--abbrev-ref', 'HEAD'], { windowsHide: true })
+        .then((r) => (r.stdout.trim() && r.stdout.trim() !== 'HEAD' ? r.stdout.trim() : 'main'))
+        .catch(() => 'main'))
     await bindRepo(ctx, projectId, user, {
       installationId: 'local',
       owner: 'local',
-      name: basename(path),
-      fullName: path,
-      defaultBranch: body.defaultBranch ?? 'main',
+      name: basename(resolvedPath),
+      fullName: resolvedPath,
+      defaultBranch: detectedBranch,
       private: true,
       provider: 'local',
     })
@@ -107,9 +214,9 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
     let installationId = query.installationId
     if (!installationId) {
       const installations = await listInstallations(ctx, projectId)
-      installationId = installations[0]?.installationId
+      installationId = installations[0]?.installationId ?? (ctx.github.mode === 'pat' ? 'pat' : undefined)
     }
-    if (!installationId) throw conflict('请先安装 GitHub App 并授权仓库')
+    if (!installationId) throw conflict('请先安装 GitHub App 或配置 GitHub PAT')
     const items = await ctx.github.installationRepos(installationId)
     return { items, mode: ctx.github.mode }
   })

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { BotSandboxConfig, BotToolPolicy, McpServerRow, TurnCheckpoint } from '../../db/schema.js'
+import type { BotModelConfig, BotSandboxConfig, BotToolPolicy, McpServerRow, TurnCheckpoint } from '../../db/schema.js'
 import type { McpClient } from '../mcp/client.js'
 import type { BrowserToolRunner } from '../sandbox/browser.js'
 import type { SandboxProvider } from '../sandbox/provider.js'
@@ -122,6 +122,7 @@ export interface TurnRuntimeInput {
   workspace?: string
   prompt: string
   packet: MainTurnPacket | ExecutorTurnPacket
+  modelConfig?: BotModelConfig
   toolPolicy?: BotToolPolicy
   resumeFrom?: TurnResumeInput
   sandbox?: SandboxProvider

@@ -22,7 +22,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     try {
-      const next = await api.session()
+      let next = await api.session()
+      if (!next.user && next.auth.desktopMode) {
+        try {
+          await api.desktopAutoLogin()
+          next = await api.session()
+        } catch {
+          // fall through to login page if desktop auto-login fails
+        }
+      }
       setSession(next)
       setError(null)
     } catch (cause) {

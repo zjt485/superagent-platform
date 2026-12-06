@@ -1,13 +1,14 @@
 import { Link } from 'react-router-dom'
 import { api } from '../../api'
-import { Badge, Button, Card, EmptyState, ErrorState, Spinner, StatCard, useAsync } from '../../components'
-import { formatNumber, labelOf, relativeTime } from '../../format'
+import { Avatar, Badge, Button, Card, EmptyState, ErrorState, Spinner, StatCard, useAsync } from '../../components'
+import { formatCost, formatNumber, labelOf, relativeTime } from '../../format'
 import type { ProjectTabProps } from './types'
 import { policyLabel } from './types'
 import { WecomJoinCard } from './WecomJoinCard'
 
 export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabProps) {
   const state = useAsync(() => api.projects.overview(project.id), [project.id])
+  const workersState = useAsync(() => api.workbench.projectWorkersStats(project.id), [project.id])
   if (state.loading) {
     return (
       <Card>
@@ -45,6 +46,96 @@ export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabPr
       </div>
 
       <WecomJoinCard project={project} role={role} refresh={refresh} onNavigate={onNavigate} />
+
+      <Card
+        title="Worker 工单完成追踪"
+        extra={
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {workersState.data && workersState.data.unassignedCount > 0 ? (
+              <span className="small muted">未指派工单 {workersState.data.unassignedCount}</span>
+            ) : null}
+            <Button size="sm" variant="subtle" onClick={() => onNavigate('roster')}>
+              管理花名册
+            </Button>
+          </div>
+        }
+      >
+        {workersState.loading ? (
+          <Spinner label="正在统计每个 Worker 工单完成情况…" />
+        ) : workersState.error || !workersState.data ? (
+          <ErrorState message={workersState.error ?? 'Worker 统计加载失败'} onRetry={workersState.reload} />
+        ) : workersState.data.workers.length === 0 ? (
+          <EmptyState
+            title="还没有配置 Worker"
+            hint="前往花名册安装内置研发角色（PM / 架构师 / 开发 / 测试）即可分工执行工单。"
+            action={
+              <Button size="sm" variant="primary" onClick={() => onNavigate('roster')}>
+                配置 Worker
+              </Button>
+            }
+          />
+        ) : (
+          <div className="worker-stats-grid">
+            {workersState.data.workers.map(({ bot, stats, activeTicket, recentTickets }) => (
+              <div key={bot.id} className="worker-stat-card">
+                <div className="worker-stat-card__head">
+                  <Avatar name={bot.name} size="sm" />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong>{bot.name}</strong>
+                      <span className="small muted">@{bot.slug}</span>
+                    </div>
+                    <div className="small muted">{bot.roleTitle}</div>
+                  </div>
+                  <Badge status={activeTicket ? 'working' : bot.status} label={activeTicket ? '执行中' : labelOf(bot.status)} />
+                </div>
+
+                <div className="progress-block">
+                  <div className="progress-block__head">
+                    <span>工单完成率</span>
+                    <span>
+                      <strong>
+                        {stats.done}/{stats.total}
+                      </strong>{' '}
+                      ({stats.completionRate}%)
+                    </span>
+                  </div>
+                  <div className="progress-track" aria-hidden>
+                    <div className="progress-fill" style={{ width: `${stats.completionRate}%` }} />
+                  </div>
+                </div>
+
+                <div className="worker-stat-card__metrics">
+                  <span>执行中 {stats.running}</span>
+                  <span>待审 {stats.review}</span>
+                  <span>失败 {stats.failed}</span>
+                  <span>{formatNumber(stats.tokens)} tok</span>
+                  <span>{formatCost(stats.cost)}</span>
+                </div>
+
+                {activeTicket ? (
+                  <Link className="worker-stat-card__active" to={`/projects/${project.id}/tickets/${activeTicket.id}`}>
+                    <span>当前：</span>
+                    <code>{activeTicket.shortName ?? activeTicket.id.slice(0, 8)}</code>
+                    <span className="truncate">{activeTicket.title}</span>
+                  </Link>
+                ) : recentTickets.length > 0 ? (
+                  <div className="worker-stat-card__recent">
+                    <span>最近：</span>
+                    {recentTickets.slice(0, 2).map((item) => (
+                      <Link key={item.id} to={`/projects/${project.id}/tickets/${item.id}`} className="chip-link">
+                        {item.shortName ?? item.id.slice(0, 8)} · {labelOf(item.stage)}
+                      </Link>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="small muted">尚无分配工单 · 在群里 @{bot.slug} 或分配任务即可启动</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
 
       <div className="grid grid--2">
         <Card

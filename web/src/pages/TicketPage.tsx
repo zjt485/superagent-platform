@@ -89,10 +89,12 @@ export function TicketPage() {
   const { projectId, ticketId } = useParams<{ projectId: string; ticketId: string }>()
   const { notify } = useToast()
   const [error, setError] = useState<string | null>(null)
+  const [merging, setMerging] = useState(false)
   const state = useAsync(async () => {
     const [detail, project] = await Promise.all([api.tickets.detail(projectId ?? '', ticketId ?? ''), api.projects.get(projectId ?? '')])
     return { detail, role: project.project.role }
   }, [projectId, ticketId])
+  const diffState = useAsync(() => api.tickets.diff(projectId ?? '', ticketId ?? ''), [projectId, ticketId])
 
   const status = state.data?.detail.ticket.status
   useEffect(() => {
@@ -121,6 +123,8 @@ export function TicketPage() {
   const planAwaiting = stage === 'plan_review' || ticket.status === 'planned'
   const retryable = stage === 'failed' || stage === 'blocked'
 
+  const canMerge = canMaintain && stage !== 'done' && stage !== 'cancelled' && Boolean(ticket.prUrl || ticket.branch)
+
   const act = async (action: 'approve' | 'cancel' | 'retry') => {
     setError(null)
     try {
@@ -129,8 +133,24 @@ export function TicketPage() {
       if (action === 'retry') await api.tickets.retry(projectId ?? '', ticket.id)
       notify(action === 'approve' ? '已批准计划并开始执行' : action === 'cancel' ? '工单已取消' : '已重新排队', 'success')
       state.reload()
+      diffState.reload()
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : '操作失败')
+    }
+  }
+
+  const handleMerge = async () => {
+    setError(null)
+    setMerging(true)
+    try {
+      const res = await api.tickets.merge(projectId ?? '', ticket.id)
+      notify(res.message || '已合并变更并关闭工单', 'success')
+      state.reload()
+      diffState.reload()
+    } catch (cause) {
+      setError(cause instanceof ApiError ? cause.message : '合并失败')
+    } finally {
+      setMerging(false)
     }
   }
 
@@ -166,13 +186,36 @@ export function TicketPage() {
             </div>
           </div>
           <div className="page-header__actions">
-            <Button size="sm" variant="subtle" onClick={state.reload}>
+            <Button
+              size="sm"
+              variant="subtle"
+              onClick={() => {
+                state.reload()
+                diffState.reload()
+              }}
+            >
               刷新
             </Button>
             {canMaintain && planAwaiting ? (
               <Button size="sm" variant="primary" onClick={() => void act('approve')}>
                 批准计划并执行
               </Button>
+            ) : null}
+            {canMerge ? (
+              <ConfirmButton
+                size="sm"
+                variant="primary"
+                title={ticket.prUrl ? '合并 Pull Request' : '合并到本地主分支'}
+                message={
+                  ticket.prUrl
+                    ? `确认将 PR (${ticket.branch ?? 'agent'}) 合并到默认分支并关闭此工单？`
+                    : `确认将本地工作树分支 (${ticket.branch}) 合并到本机主仓库并关闭此工单？`
+                }
+                confirmLabel={merging ? '合并中…' : '确认合并'}
+                onConfirm={handleMerge}
+              >
+                {ticket.prUrl ? '合并 PR' : '合并到主分支'}
+              </ConfirmButton>
             ) : null}
             {canMaintain && retryable ? (
               <Button size="sm" variant="primary" onClick={() => void act('retry')}>
@@ -207,6 +250,21 @@ export function TicketPage() {
           <Card title="需求">
             <div className="ticket-body">{ticket.body}</div>
           </Card>
+
+          {diffState.data && (diffState.data.diffStat || diffState.data.diff) ? (
+            <Card
+              title="代码变更 Diff"
+              extra={
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {diffState.data.branch ? <code className="mono small">{diffState.data.branch}</code> : null}
+                  {diffState.data.headCommit ? <code className="mono small muted">{diffState.data.headCommit.slice(0, 7)}</code> : null}
+                </div>
+              }
+            >
+              {diffState.data.diffStat ? <pre className="diff-stat">{diffState.data.diffStat}</pre> : null}
+              {diffState.data.diff ? <pre className="diff-code">{diffState.data.diff}</pre> : null}
+            </Card>
+          ) : null}
 
           <Card
             title="Executor Session"

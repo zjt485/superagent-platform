@@ -27,6 +27,7 @@ import {
 } from '../db/schema.js'
 import { receiveCoreTrigger } from '../core/intake.js'
 import { handleCoreCommand } from '../core/commands.js'
+import type { CoreContext } from '../core/operations.js'
 
 export interface RoomWithMeta extends RoomRow {
   bots: Array<Pick<BotRow, 'id' | 'slug' | 'name' | 'roleTitle' | 'avatar' | 'status' | 'sandboxState'>>
@@ -516,7 +517,7 @@ export async function appendRoomMessage(
 
 /** Post a human message from the Web Room UI, triggering commands or Core Router. */
 export async function postRoomMessage(
-  deps: Deps & { events?: ProjectEventBus },
+  deps: Deps & { events?: ProjectEventBus } & Partial<CoreContext>,
   projectId: string,
   roomId: string,
   actor: { id: string; name: string; isAdmin: boolean },
@@ -559,6 +560,8 @@ export async function postRoomMessage(
       command,
       at,
       dedupeKey: `cmd:web:${message.id}`,
+      actor,
+      ...(deps.queue ? { ctx: deps as CoreContext } : {}),
     })
     if (handled.action === 'command' && handled.reply) {
       await appendRoomMessage(deps.db, {

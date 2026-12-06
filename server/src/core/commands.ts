@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull } from 'drizzle-orm'
 
 import type { Database } from '../db/client.js'
-import { outboxEvents, sessionTurns, tickets, type TicketRow } from '../db/schema.js'
+import { actionApprovals, outboxEvents, sessionTurns, tickets, type TicketRow } from '../db/schema.js'
 import { newId } from '../domain/ids.js'
 import type { ParsedCommand } from '../domain/intake.js'
 import { atLeast, type MemberRole } from '../domain/status.js'
@@ -11,6 +11,8 @@ import { insertTicketInput } from './store/inputs.js'
 import { ensureExecutorSession } from './store/sessions.js'
 import { setTicketStage } from './store/tickets.js'
 import { insertTurn, nextTurnSeq } from './store/turns.js'
+import { getTicketDiff, mergeTicketDelivery, type CoreContext } from './operations.js'
+import { decideActionApproval } from '../services/approvals.js'
 
 export interface CoreCommandInput {
   db: Database
@@ -21,6 +23,8 @@ export interface CoreCommandInput {
   command: ParsedCommand
   at: Date
   dedupeKey?: string
+  actor?: { id: string; name: string; isAdmin?: boolean }
+  ctx?: CoreContext
 }
 
 export interface CoreCommandResult {
@@ -88,15 +92,16 @@ export async function handleCoreCommand(input: CoreCommandInput): Promise<CoreCo
   if (!atLeast(input.role, 'viewer')) return { action: 'ignored', reason: 'not_member' }
 
   if (input.command.name === 'help') {
-    await reply(input, ticket?.id ?? null, '命令：/status /approve /cancel /retry')
-    return { action: 'command', reply: 'help' }
+    const helpText = '命令：/status /diff /approve /reject /merge /retry /cancel'
+    await reply(input, ticket?.id ?? null, helpText)
+    return { action: 'command', reply: helpText }
   }
 
   if (input.command.name === 'status') {
     const text =
       ticket === undefined
         ? '当前线程没有工单。'
-        : `${ticket.shortName ?? ticket.id} · ${ticket.stage ?? 'unknown'} · ${ticket.title}`
+        : `${ticket.shortName ?? ticket.id} · ${ticket.stage ?? 'unknown'} · ${ticket.title}${ticket.prUrl ? `\nPR：${ticket.prUrl}` : ''}`
     await reply(input, ticket?.id ?? null, text)
     return { action: 'command', reply: text }
   }
@@ -106,12 +111,42 @@ export async function handleCoreCommand(input: CoreCommandInput): Promise<CoreCo
     return { action: 'command', reply: 'no_ticket' }
   }
 
+  if (input.command.name === 'diff') {
+    const deps = input.ctx ?? ({ db: input.db } as CoreContext)
+    const info = await getTicketDiff(deps, input.projectId, ticket.id)
+    const body = info.diffStat
+      ? `📋 ${ticket.shortName ?? ticket.id} 改动概览${info.branch ? ` (${info.branch})` : ''}：\n${info.diffStat}${info.diff ? `\n\n\`\`\`diff\n${info.diff.slice(0, 1800)}\n\`\`\`` : ''}${info.prUrl ? `\nPR：${info.prUrl}` : ''}`
+      : `${ticket.shortName ?? ticket.id} 暂无代码 Diff${info.prUrl ? `（PR：${info.prUrl}）` : ''}。`
+    await reply(input, ticket.id, body)
+    return { action: 'command', reply: body }
+  }
+
   const stage = (ticket.stage ?? 'queued') as TicketStage
 
   if (input.command.name === 'approve') {
     if (!atLeast(input.role, 'maintainer')) return { action: 'ignored', reason: 'insufficient_role' }
+    if (stage === 'waiting_approval' && input.ctx && input.actor) {
+      const [pendingApproval] = await input.db
+        .select()
+        .from(actionApprovals)
+        .where(and(eq(actionApprovals.projectId, input.projectId), eq(actionApprovals.ticketId, ticket.id), eq(actionApprovals.status, 'pending')))
+        .orderBy(desc(actionApprovals.createdAt))
+        .limit(1)
+      if (pendingApproval) {
+        await decideActionApproval(
+          input.ctx,
+          input.projectId,
+          pendingApproval.id,
+          { id: input.actor.id, name: input.actor.name, isAdmin: Boolean(input.actor.isAdmin) },
+          { decision: 'approved' },
+        )
+        const msg = `✅ 已批准 ${ticket.shortName ?? ticket.id} 的待审操作「${pendingApproval.title}」，Bot 已继续执行。`
+        await reply(input, ticket.id, msg)
+        return { action: 'command', reply: msg }
+      }
+    }
     if (stage !== 'plan_review') {
-      await reply(input, ticket.id, '当前工单不在计划审批阶段。')
+      await reply(input, ticket.id, '当前工单不在计划审批或工具审批阶段。')
       return { action: 'command', reply: 'not_plan_review' }
     }
     const approval = await insertTicketInput(input.db, {
@@ -138,6 +173,56 @@ export async function handleCoreCommand(input: CoreCommandInput): Promise<CoreCo
     await setTicketStage(input.db, ticket.id, nextStage('plan_review', { type: 'approve' }), input.at)
     await reply(input, ticket.id, `已批准 ${ticket.shortName ?? ticket.id} 的计划，下一回合继续。`)
     return { action: 'command', reply: 'approved' }
+  }
+
+  if (input.command.name === 'reject') {
+    if (!atLeast(input.role, 'maintainer')) return { action: 'ignored', reason: 'insufficient_role' }
+    if (!input.ctx || !input.actor) {
+      await reply(input, ticket.id, '当前上下文不支持拒绝工具审批，请在工作台审批收件箱操作。')
+      return { action: 'command', reply: 'reject_unavailable' }
+    }
+    const [pendingApproval] = await input.db
+      .select()
+      .from(actionApprovals)
+      .where(and(eq(actionApprovals.projectId, input.projectId), eq(actionApprovals.ticketId, ticket.id), eq(actionApprovals.status, 'pending')))
+      .orderBy(desc(actionApprovals.createdAt))
+      .limit(1)
+    if (!pendingApproval) {
+      await reply(input, ticket.id, `${ticket.shortName ?? ticket.id} 当前没有待人工审批的高风险操作。`)
+      return { action: 'command', reply: 'no_pending_approval' }
+    }
+    const reason = input.command.arg && input.command.arg.toLowerCase() !== ticket.shortName?.toLowerCase() ? input.command.arg : undefined
+    await decideActionApproval(
+      input.ctx,
+      input.projectId,
+      pendingApproval.id,
+      { id: input.actor.id, name: input.actor.name, isAdmin: Boolean(input.actor.isAdmin) },
+      { decision: 'rejected', ...(reason ? { comment: reason } : {}) },
+    )
+    const msg = `🛑 已拒绝 ${ticket.shortName ?? ticket.id} 的操作「${pendingApproval.title}」。`
+    await reply(input, ticket.id, msg)
+    return { action: 'command', reply: msg }
+  }
+
+  if (input.command.name === 'merge') {
+    if (!atLeast(input.role, 'maintainer')) return { action: 'ignored', reason: 'insufficient_role' }
+    if (!input.ctx || !input.actor) {
+      await reply(input, ticket.id, '当前上下文不支持执行合并。')
+      return { action: 'command', reply: 'merge_unavailable' }
+    }
+    try {
+      const merged = await mergeTicketDelivery(input.ctx, input.projectId, ticket.id, {
+        id: input.actor.id,
+        name: input.actor.name,
+      })
+      const msg = `✅ ${merged.message}${merged.sha ? ` (${merged.sha.slice(0, 7)})` : ''}`
+      await reply(input, ticket.id, msg)
+      return { action: 'command', reply: msg }
+    } catch (error) {
+      const msg = `⚠️ 合并失败：${error instanceof Error ? error.message : String(error)}`
+      await reply(input, ticket.id, msg)
+      return { action: 'command', reply: msg }
+    }
   }
 
   if (input.command.name === 'cancel') {

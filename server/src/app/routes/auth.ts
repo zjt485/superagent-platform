@@ -39,6 +39,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
     publicBaseUrl: ctx.config.PUBLIC_BASE_URL,
     auth: {
       devLogin: ctx.config.AUTH_DEV_LOGIN,
+      desktopMode: ctx.config.DESKTOP_MODE,
       oauth: { feishu: Boolean(ctx.oauth.feishu), wecom: Boolean(ctx.oauth.wecom) },
     },
   }))

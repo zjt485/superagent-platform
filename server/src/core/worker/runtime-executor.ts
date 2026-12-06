@@ -95,6 +95,7 @@ export class RuntimeExecutor implements Executor {
         workspace: context.worktreePath,
         prompt: context.prompt,
         packet: context.packet,
+        ...(context.modelConfig === undefined ? {} : { modelConfig: context.modelConfig }),
         ...(context.toolPolicy === undefined ? {} : { toolPolicy: context.toolPolicy }),
         ...(context.resumeFrom === undefined ? {} : { resumeFrom: context.resumeFrom }),
         ...(context.sandbox === undefined ? {} : { sandbox: context.sandbox }),

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { AppContext } from '../context.js'
 import { parseBody, parseQuery, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
 import { requireProjectAccess } from '../../services/access.js'
-import { approveTicketPlan, createConsoleTicket, retryCoreTicket, stopCoreTicket } from '../../core/operations.js'
+import { approveTicketPlan, createConsoleTicket, getTicketDiff, mergeTicketDelivery, retryCoreTicket, stopCoreTicket } from '../../core/operations.js'
 import { listTicketsView, ticketDetailView, runDetailView } from '../../core/views.js'
 import { channels, tickets } from '../../db/schema.js'
 import { and, eq } from 'drizzle-orm'
@@ -27,6 +27,7 @@ const listQuerySchema = z.object({
 })
 
 const actionSchema = z.object({ comment: z.string().trim().max(2000).optional() })
+const mergeSchema = z.object({ mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional() })
 const aliasCreateSchema = createTicketSchema.extend({ projectId: z.string().uuid() })
 
 async function createForProject(
@@ -125,6 +126,21 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: AppContext): voi
     await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'maintainer')
     const ticket = await retryCoreTicket(ctx, projectId, uuidParam(request, 'ticketId'), user)
     return { ticket }
+  })
+
+  app.get('/v1/projects/:id/tickets/:ticketId/diff', async (request) => {
+    const user = requireUser(request)
+    const projectId = uuidParam(request)
+    await requireProjectAccess(ctx, projectId, user.id, user.isAdmin)
+    return await getTicketDiff(ctx, projectId, uuidParam(request, 'ticketId'))
+  })
+
+  app.post('/v1/projects/:id/tickets/:ticketId/merge', async (request) => {
+    const user = requireUser(request)
+    const projectId = uuidParam(request)
+    await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'maintainer')
+    const body = parseBody(mergeSchema, request)
+    return await mergeTicketDelivery(ctx, projectId, uuidParam(request, 'ticketId'), user, body)
   })
 
   app.post('/v1/tickets', async (request, reply) => {

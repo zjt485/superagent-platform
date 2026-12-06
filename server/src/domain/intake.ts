@@ -3,7 +3,7 @@ import type { MemberRole, ProjectStatus, TicketStatus } from './status.js'
 import { atLeast } from './status.js'
 import type { ProjectPolicy } from './policy.js'
 
-export const COMMANDS = ['status', 'cancel', 'retry', 'approve', 'bind', 'help'] as const
+export const COMMANDS = ['status', 'diff', 'cancel', 'retry', 'approve', 'reject', 'merge', 'bind', 'help'] as const
 export type CommandName = (typeof COMMANDS)[number] | 'unknown'
 
 export interface ParsedCommand {
@@ -28,14 +28,17 @@ export function parseCommand(text: string): ParsedCommand | null {
 }
 
 /** Commands any member (including viewers) may use. */
-const READ_ONLY_COMMANDS: readonly CommandName[] = ['status', 'help']
+const READ_ONLY_COMMANDS: readonly CommandName[] = ['status', 'diff', 'help']
 
 export const commandNeedsRole: Record<Exclude<CommandName, 'unknown'>, MemberRole> = {
   status: 'viewer',
+  diff: 'viewer',
   help: 'viewer',
   cancel: 'maintainer',
   retry: 'maintainer',
   approve: 'maintainer',
+  reject: 'maintainer',
+  merge: 'maintainer',
   bind: 'maintainer',
 }
 

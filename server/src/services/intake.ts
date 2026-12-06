@@ -226,6 +226,7 @@ export async function ingestInboundEvent(ctx: CoreContext, event: InboundEvent):
         results.push({ action: 'ignored', reason: 'project_not_active' })
         continue
       }
+      const [actorUser] = userId ? await ctx.db.select().from(users).where(eq(users.id, userId)) : []
       const handled = await handleCoreCommand({
         db: ctx.db,
         projectId: project.id,
@@ -235,6 +236,8 @@ export async function ingestInboundEvent(ctx: CoreContext, event: InboundEvent):
         command,
         at,
         dedupeKey: `cmd:${message.providerMessageId}`,
+        ctx,
+        ...(actorUser ? { actor: { id: actorUser.id, name: actorUser.name, isAdmin: actorUser.isAdmin } } : {}),
       })
       results.push(
         handled.action === 'command'

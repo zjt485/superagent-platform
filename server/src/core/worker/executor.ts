@@ -1,4 +1,4 @@
-import type { BotSandboxConfig, BotToolPolicy, McpServerRow } from '../../db/schema.js'
+import type { BotModelConfig, BotSandboxConfig, BotToolPolicy, McpServerRow } from '../../db/schema.js'
 import type { ExecutorTurnPacket, TurnResumeInput } from '../agent/types.js'
 import type { Report } from '../domain/types.js'
 import type { McpClient } from '../mcp/client.js'
@@ -20,6 +20,7 @@ export interface TurnContext {
   transcriptPath: string
   inputs: string[]
   model: string | null
+  modelConfig?: BotModelConfig
   prompt: string
   packet: ExecutorTurnPacket
   toolPolicy?: BotToolPolicy

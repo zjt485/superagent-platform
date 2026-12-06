@@ -42,6 +42,7 @@ export const configSchema = z
     PORT: integer(3000, 1),
     APP_NAME: text('Superagent'),
     PUBLIC_BASE_URL: text('http://localhost:3000').transform((value) => value.replace(/\/+$/, '')),
+    DESKTOP_MODE: boolean(false),
 
     // Persistence. With no DATABASE_URL the process uses an embedded PGlite
     // database on disk (development and demos); production points at Postgres.
@@ -76,17 +77,19 @@ export const configSchema = z
     WECOM_BOT_ID: optionalText,
     WECOM_BOT_SECRET: optionalText,
     WECOM_BOT_WS_URL: optionalText,
+    WECOM_OWNER_USER_ID: optionalText,
 
-    // GitHub App. Without credentials the deployment runs the mock GitHub
+    // GitHub App or PAT. Without credentials the deployment runs the mock GitHub
     // adapter (deterministic PR URLs) so the pipeline is demonstrable locally.
     GITHUB_APP_ID: optionalText,
     GITHUB_APP_SLUG: optionalText,
     GITHUB_APP_PRIVATE_KEY: optionalText,
     GITHUB_APP_PRIVATE_KEY_PATH: optionalText,
+    GITHUB_TOKEN: optionalText,
     GITHUB_WEBHOOK_SECRET: optionalText,
     GITHUB_API_BASE: text('https://api.github.com'),
     GITHUB_WEB_BASE: text('https://github.com'),
-    GITHUB_MODE: z.enum(['auto', 'app', 'mock']).default('auto'),
+    GITHUB_MODE: z.enum(['auto', 'app', 'pat', 'mock']).default('auto'),
 
     // Queue.
     QUEUE_DRIVER: z.enum(['db', 'redis']).default('db'),
@@ -166,10 +169,17 @@ export function hasGithubApp(config: Config): boolean {
   return Boolean(config.GITHUB_APP_ID && (config.GITHUB_APP_PRIVATE_KEY || config.GITHUB_APP_PRIVATE_KEY_PATH))
 }
 
-export function githubMode(config: Config): 'app' | 'mock' {
+export function hasGithubPat(config: Config): boolean {
+  return Boolean(config.GITHUB_TOKEN)
+}
+
+export function githubMode(config: Config): 'app' | 'pat' | 'mock' {
   if (config.GITHUB_MODE === 'mock') return 'mock'
   if (config.GITHUB_MODE === 'app') return 'app'
-  return hasGithubApp(config) ? 'app' : 'mock'
+  if (config.GITHUB_MODE === 'pat') return 'pat'
+  if (hasGithubApp(config)) return 'app'
+  if (hasGithubPat(config)) return 'pat'
+  return 'mock'
 }
 
 export function hasFeishu(config: Config): boolean {

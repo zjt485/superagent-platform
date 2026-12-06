@@ -1,9 +1,20 @@
 /**
  * Loads `.env` for local runs without overriding real environment variables.
- * Docker injects configuration directly, so this is a no-op there.
+ * Desktop mode sets SUPERAGENT_ENV_FILE so settings live under userData.
  */
+export function resolveEnvFilePath(): string | null {
+  const explicit = process.env.SUPERAGENT_ENV_FILE?.trim()
+  if (explicit) return explicit
+  return null
+}
+
 export function loadLocalEnv(): void {
-  for (const file of ['.env', '../.env']) {
+  const candidates = [
+    ...(process.env.SUPERAGENT_ENV_FILE ? [process.env.SUPERAGENT_ENV_FILE] : []),
+    '.env',
+    '../.env',
+  ]
+  for (const file of candidates) {
     try {
       process.loadEnvFile(file)
     } catch {

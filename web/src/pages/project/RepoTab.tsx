@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { api, ApiError, type RepoCandidate } from '../../api'
 import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Field, Spinner, useAsync, useToast } from '../../components'
 import type { ProjectTabProps } from './types'
@@ -10,7 +11,7 @@ export function RepoTab({ project, role }: ProjectTabProps) {
   const state = useAsync(() => api.repo.get(project.id), [project.id])
   const [candidates, setCandidates] = useState<RepoCandidate[] | null>(null)
   const [loadingCandidates, setLoadingCandidates] = useState(false)
-  const [mode, setMode] = useState<'app' | 'mock' | null>(null)
+  const [mode, setMode] = useState<'app' | 'pat' | 'mock' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [installationId, setInstallationId] = useState('')
@@ -20,6 +21,7 @@ export function RepoTab({ project, role }: ProjectTabProps) {
 
   const repo = state.data?.repo ?? null
   const installations = state.data?.installations ?? []
+  const activeMode = mode ?? state.data?.mode ?? 'mock'
 
   const loadCandidates = async () => {
     setLoadingCandidates(true)
@@ -40,7 +42,7 @@ export function RepoTab({ project, role }: ProjectTabProps) {
     setError(null)
     try {
       await api.repo.bind(project.id, {
-        installationId: installations[0]?.installationId ?? '1',
+        installationId: activeMode === 'pat' ? 'pat' : installations[0]?.installationId ?? '1',
         owner: candidate.owner,
         name: candidate.name,
         defaultBranch: candidate.defaultBranch,
@@ -60,7 +62,7 @@ export function RepoTab({ project, role }: ProjectTabProps) {
     setError(null)
     try {
       await api.repo.bind(project.id, {
-        installationId: installationId.trim(),
+        installationId: installationId.trim() || (activeMode === 'pat' ? 'pat' : '1'),
         owner: repoOwner.trim(),
         name: repoName.trim(),
         defaultBranch: branch.trim() || 'main',
@@ -80,7 +82,10 @@ export function RepoTab({ project, role }: ProjectTabProps) {
         title="GitHub 仓库"
         extra={
           <>
-            <Badge tone={state.data?.mode === 'mock' ? 'warning' : 'neutral'} label={state.data?.mode === 'mock' ? 'Mock 模式' : 'GitHub App'} />
+            <Badge
+              tone={activeMode === 'pat' ? 'success' : activeMode === 'mock' ? 'warning' : 'neutral'}
+              label={activeMode === 'pat' ? 'GitHub PAT' : activeMode === 'mock' ? 'Mock 模式' : 'GitHub App'}
+            />
             {repo ? (
               <ConfirmButton
                 title="解绑仓库"
@@ -152,21 +157,36 @@ export function RepoTab({ project, role }: ProjectTabProps) {
 
       {!repo ? (
         <div className="grid grid--2">
-          <Card title="绑定方式一：GitHub App 授权">
-            <p className="small muted" style={{ lineHeight: 1.8 }}>
-              安装 GitHub App 并授权仓库。安装回调会把 installation 记录到当前项目，然后可以从已授权仓库列表里选择。
-            </p>
-            <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
-              <a className="btn btn--primary btn--sm" href={api.repo.installUrl(project.id)}>
-                安装 / 授权 GitHub App
-              </a>
-              <Button size="sm" onClick={loadCandidates} loading={loadingCandidates} disabled={!owner}>
-                从已授权仓库选择
-              </Button>
-            </div>
+          <Card title={activeMode === 'pat' ? '绑定方式一：从你的 GitHub 账号选择' : '绑定方式一：GitHub App 授权'}>
+            {activeMode === 'pat' ? (
+              <>
+                <p className="small muted" style={{ lineHeight: 1.8 }}>
+                  已通过 Personal Access Token 连接你的 GitHub 账号。可直接拉取账号下的仓库并一键绑定，也可在「<Link to="/settings">桌面与通道设置</Link>」更换 Token。
+                </p>
+                <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
+                  <Button variant="primary" size="sm" onClick={loadCandidates} loading={loadingCandidates} disabled={!owner}>
+                    读取我的 GitHub 仓库列表
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="small muted" style={{ lineHeight: 1.8 }}>
+                  安装 GitHub App 并授权仓库，或前往「<Link to="/settings">桌面与通道设置</Link>」填入 GitHub Personal Access Token 零配置直连。
+                </p>
+                <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
+                  <a className="btn btn--primary btn--sm" href={api.repo.installUrl(project.id)}>
+                    安装 / 授权 GitHub App
+                  </a>
+                  <Button size="sm" onClick={loadCandidates} loading={loadingCandidates} disabled={!owner}>
+                    从已授权仓库选择
+                  </Button>
+                </div>
+              </>
+            )}
             {mode === 'mock' || state.data?.mode === 'mock' ? (
               <div className="notice notice--warning" style={{ marginTop: 12 }}>
-                当前是 Mock GitHub 模式：不会访问 GitHub。安装会模拟回调，仓库列表来自内置演示数据。
+                当前是 Mock GitHub 模式：不会访问 GitHub。建议前往「<Link to="/settings">桌面与通道设置</Link>」配置 GitHub PAT。
               </div>
             ) : null}
             {installations.length > 0 ? (
@@ -180,13 +200,15 @@ export function RepoTab({ project, role }: ProjectTabProps) {
             <div className="form-stack">
               {!formOpen ? (
                 <Button variant="subtle" size="sm" onClick={() => setFormOpen(true)} disabled={!owner}>
-                  手动填写 installation / 仓库
+                  手动填写仓库信息
                 </Button>
               ) : (
                 <>
-                  <Field label="Installation ID" hint="GitHub App 安装 ID，或 Mock 模式下的占位值。">
-                    <input className="input" value={installationId} onChange={(event) => setInstallationId(event.target.value)} placeholder="12345678" />
-                  </Field>
+                  {activeMode !== 'pat' ? (
+                    <Field label="Installation ID" hint="GitHub App 安装 ID，或 Mock 模式下的占位值。">
+                      <input className="input" value={installationId} onChange={(event) => setInstallationId(event.target.value)} placeholder="12345678" />
+                    </Field>
+                  ) : null}
                   <div className="form-row">
                     <Field label="仓库 Owner">
                       <input className="input" value={repoOwner} onChange={(event) => setRepoOwner(event.target.value)} placeholder="demo-org" />
@@ -202,7 +224,7 @@ export function RepoTab({ project, role }: ProjectTabProps) {
                     <Button size="sm" onClick={() => setFormOpen(false)}>
                       收起
                     </Button>
-                    <Button variant="primary" size="sm" onClick={bindManual} disabled={!installationId.trim() || !repoOwner.trim() || !repoName.trim()}>
+                    <Button variant="primary" size="sm" onClick={bindManual} disabled={(activeMode !== 'pat' && !installationId.trim()) || !repoOwner.trim() || !repoName.trim()}>
                       绑定
                     </Button>
                   </div>

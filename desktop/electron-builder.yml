@@ -1,0 +1,33 @@
+appId: dev.superagent.grokbot
+productName: Grok Bot
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: ../server/dist
+    to: server/dist
+  - from: ../server/public
+    to: server/public
+  - from: ../server/package.json
+    to: server/package.json
+  - from: ../server/node_modules
+    to: server/node_modules
+asar: true
+win:
+  target:
+    - nsis
+  artifactName: Grok-Bot-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dmg
+  category: public.app-category.developer-tools
+linux:
+  target:
+    - AppImage
+  category: Development

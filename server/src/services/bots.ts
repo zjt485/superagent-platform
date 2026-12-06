@@ -40,7 +40,7 @@ export const RD_BOT_TEMPLATES: readonly BotTemplate[] = [
       '当调研完成且需要进入需求拆解时，使用 handoff 工具交接给 @pm；若结论明确可直接改代码，可交接给 @engineer。',
     ].join('\n'),
     toolPolicy: {
-      allowedTools: ['read_file', 'list_files', 'write_file', 'browser_open', 'browser_extract', 'browser_screenshot', 'handoff'],
+      allowedTools: ['read_file', 'list_files', 'grep_files', 'glob_files', 'write_file', 'edit_file', 'browser_open', 'browser_extract', 'browser_screenshot', 'handoff'],
       rules: {
         github_push_and_pr: 'deny',
         run_command: 'confirm',
@@ -59,7 +59,7 @@ export const RD_BOT_TEMPLATES: readonly BotTemplate[] = [
       '当规格确认可进入研发实现时，使用 handoff 工具交接给 @engineer，附带明确的验收标准。',
     ].join('\n'),
     toolPolicy: {
-      allowedTools: ['read_file', 'list_files', 'write_file', 'browser_open', 'browser_screenshot', 'handoff'],
+      allowedTools: ['read_file', 'list_files', 'grep_files', 'glob_files', 'write_file', 'edit_file', 'browser_open', 'browser_screenshot', 'handoff'],
       rules: {
         github_push_and_pr: 'confirm',
         run_command: 'confirm',
@@ -78,7 +78,7 @@ export const RD_BOT_TEMPLATES: readonly BotTemplate[] = [
       '实现验证完毕后，可交由平台提交分支开 PR，必要时使用 handoff 工具交接给 @qa 做回归巡检。',
     ].join('\n'),
     toolPolicy: {
-      allowedTools: ['read_file', 'write_file', 'list_files', 'run_command', 'browser_open', 'browser_screenshot', 'handoff'],
+      allowedTools: ['read_file', 'edit_file', 'write_file', 'list_files', 'grep_files', 'glob_files', 'run_command', 'browser_open', 'browser_screenshot', 'handoff'],
       rules: {
         github_push_and_pr: 'confirm',
       },
@@ -96,7 +96,7 @@ export const RD_BOT_TEMPLATES: readonly BotTemplate[] = [
       '如发现可复现缺陷，附带复现步骤与截图使用 handoff 工具交接给 @engineer 修复。',
     ].join('\n'),
     toolPolicy: {
-      allowedTools: ['read_file', 'list_files', 'run_command', 'browser_open', 'browser_click', 'browser_type', 'browser_extract', 'browser_screenshot', 'handoff'],
+      allowedTools: ['read_file', 'list_files', 'grep_files', 'glob_files', 'run_command', 'browser_open', 'browser_click', 'browser_type', 'browser_extract', 'browser_screenshot', 'handoff'],
       rules: {
         github_push_and_pr: 'confirm',
       },
