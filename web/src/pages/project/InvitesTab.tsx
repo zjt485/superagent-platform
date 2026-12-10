@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, ApiError, type Invite } from '../../api'
-import { Badge, Button, Card, ConfirmButton, CopyButton, EmptyState, ErrorNotice, ErrorState, Field, Spinner, useAsync, useToast } from '../../components'
-import { ROLE_LABELS, formatDate, relativeTime } from '../../format'
+import { Badge, Button, Card, ConfirmButton, CopyButton, EmptyState, ErrorNotice, ErrorState, Field, Select, Spinner, useAsync, useToast } from '../../components'
+import { ROLE_LABELS, formatDate, relativeTime, safeUrl } from '../../format'
 import type { ProjectTabProps } from './types'
 import { isOwner } from './types'
 
@@ -39,11 +39,16 @@ export function InvitesTab({ project, role }: ProjectTabProps) {
         <div className="form-stack">
           <div className="form-row">
             <Field label="加入后的角色">
-              <select className="select" value={inviteRole} onChange={(event) => setInviteRole(event.target.value)}>
-                <option value="member">Member</option>
-                <option value="maintainer">Maintainer</option>
-                <option value="viewer">Viewer</option>
-              </select>
+              <Select
+                ariaLabel="加入后的角色"
+                value={inviteRole}
+                onChange={setInviteRole}
+                options={[
+                  { value: 'member', label: 'Member' },
+                  { value: 'maintainer', label: 'Maintainer' },
+                  { value: 'viewer', label: 'Viewer' },
+                ]}
+              />
             </Field>
             <Field label="最大使用次数">
               <input className="input" type="number" min={1} max={1000} value={maxUses} onChange={(event) => setMaxUses(Number(event.target.value) || 1)} />
@@ -72,7 +77,10 @@ export function InvitesTab({ project, role }: ProjectTabProps) {
           }
         >
           <div className="qr-panel">
-            {created.qrDataUrl ? <img src={created.qrDataUrl} alt="项目邀请二维码" /> : null}
+            {(() => {
+              const safeQr = safeUrl(created.qrDataUrl, true)
+              return safeQr ? <img src={safeQr} alt="项目邀请二维码" /> : null
+            })()}
             <div className="qr-panel__meta">
               <strong style={{ fontSize: 14 }}>扫码加入 {project.name}</strong>
               <span className="small muted">
@@ -89,8 +97,8 @@ export function InvitesTab({ project, role }: ProjectTabProps) {
       ) : null}
 
       <Card title="邀请记录">
-        {state.loading ? <Spinner label="正在加载邀请…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载邀请…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && items.length === 0 ? <EmptyState title="还没有邀请记录" hint="生成邀请后，成员扫码登录即可加入项目。" /> : null}
         {items.length > 0 ? (
           <div className="table-wrap">

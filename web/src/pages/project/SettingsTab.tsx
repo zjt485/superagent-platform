@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { api, ApiError, type ModelConfig, type Policy } from '../../api'
-import { Button, Card, ErrorNotice, Field, useToast } from '../../components'
+import { Button, Card, ErrorNotice, Field, Select, useToast } from '../../components'
 import type { ProjectTabProps } from './types'
 import { isOwner } from './types'
 
@@ -72,10 +72,16 @@ export function SettingsTab({ project, role, refresh }: ProjectTabProps) {
         <div className="form-stack">
           <div className="form-row">
             <Field label="计划审批" hint="需要审批时，计划生成后等待 Maintainer 批准才执行。">
-              <select className="select" value={form.policy.planApproval} onChange={(event) => updatePolicy('planApproval', event.target.value as Policy['planApproval'])} disabled={!owner}>
-                <option value="auto">自动执行（生成计划后直接执行）</option>
-                <option value="required">需要 Maintainer 审批</option>
-              </select>
+              <Select
+                ariaLabel="计划审批"
+                value={form.policy.planApproval}
+                disabled={!owner}
+                onChange={(value) => updatePolicy('planApproval', value as Policy['planApproval'])}
+                options={[
+                  { value: 'auto', label: '自动执行（生成计划后直接执行）' },
+                  { value: 'required', label: '需要 Maintainer 审批' },
+                ]}
+              />
             </Field>
             <Field label="项目并发运行数" hint="同一项目同时执行的 Run 上限（1–4）。">
               <input
@@ -110,12 +116,18 @@ export function SettingsTab({ project, role, refresh }: ProjectTabProps) {
 
           <div className="form-row">
             <Field label="模型提供方">
-              <select className="select" value={form.model.provider} onChange={(event) => updateModel('provider', event.target.value)} disabled={!owner}>
-                <option value="deepseek">DeepSeek</option>
-                <option value="openai">OpenAI</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="custom">自定义</option>
-              </select>
+              <Select
+                ariaLabel="模型提供方"
+                value={form.model.provider}
+                disabled={!owner}
+                onChange={(value) => updateModel('provider', value)}
+                options={[
+                  { value: 'deepseek', label: 'DeepSeek' },
+                  { value: 'openai', label: 'OpenAI' },
+                  { value: 'anthropic', label: 'Anthropic' },
+                  { value: 'custom', label: '自定义' },
+                ]}
+              />
             </Field>
             <Field label="Temperature">
               <input className="input" type="number" min={0} max={2} step={0.1} value={form.model.temperature} onChange={(event) => updateModel('temperature', Number(event.target.value))} disabled={!owner} />

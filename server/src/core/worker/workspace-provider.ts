@@ -27,6 +27,7 @@ export interface WorkspaceProvider {
 export interface GitWorkspaceProviderOptions {
   rootDir: string
   remoteUrl: (project: ProjectRow) => string | null | Promise<string | null>
+  defaultBranch?: (project: ProjectRow) => string | null | Promise<string | null>
   env?: Record<string, string>
   envForProject?: (project: ProjectRow) => Record<string, string> | Promise<Record<string, string>>
   branchPrefix?: string
@@ -54,6 +55,7 @@ export class GitWorkspaceProvider implements WorkspaceProvider {
       this.options.envForProject !== undefined
         ? await this.options.envForProject(input.project)
         : this.options.env
+    const fallbackBase = (await this.options.defaultBranch?.(input.project)) ?? 'HEAD'
 
     await ensureMirror({
       remoteUrl,
@@ -64,7 +66,7 @@ export class GitWorkspaceProvider implements WorkspaceProvider {
       mirrorDir,
       worktreeDir,
       branch,
-      baseRef: input.ticket.baseRef ?? 'HEAD',
+      baseRef: input.ticket.baseRef ?? fallbackBase,
       ...(env === undefined ? {} : { env }),
     })
 
@@ -91,6 +93,13 @@ export function createDbWorkspaceProvider(options: DbWorkspaceProviderOptions): 
   return new GitWorkspaceProvider({
     rootDir: options.rootDir,
     ...(options.branchPrefix === undefined ? {} : { branchPrefix: options.branchPrefix }),
+    defaultBranch: async (project) => {
+      const [repo] = await options.db
+        .select({ defaultBranch: repos.defaultBranch })
+        .from(repos)
+        .where(eq(repos.projectId, project.id))
+      return repo?.defaultBranch ?? null
+    },
     remoteUrl: async (project) => {
       const [repo] = await options.db.select().from(repos).where(eq(repos.projectId, project.id))
       if (repo === undefined) return null

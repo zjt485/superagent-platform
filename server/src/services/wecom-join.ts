@@ -96,6 +96,11 @@ export async function existingManagedJoin(
   return { project, channel, join: await createJoinLink(deps, project, channel) }
 }
 
+export interface CreateManagedWecomGroupOptions {
+  ownerUserId?: string
+  memberUserIds?: string[]
+}
+
 /**
  * Creates an app-managed WeCom chat with the current Owner and all project
  * members that have a WeCom identity. The platform QR then adds scanners via
@@ -105,6 +110,7 @@ export async function createManagedWecomGroup(
   deps: WecomJoinDeps,
   projectId: string,
   actor: { id: string; name: string; isAdmin: boolean },
+  options?: CreateManagedWecomGroupOptions,
 ): Promise<ManagedGroupSetup> {
   const access = await requireProjectAccess(deps, projectId, actor.id, actor.isAdmin, 'owner')
   const project = access.project
@@ -126,12 +132,33 @@ export async function createManagedWecomGroup(
   if (!adapter?.createChat) {
     throw new AppError(503, 'internal', '企业微信未配置自建应用（CorpID/Secret），无法创建应用群')
   }
-  const [ownerIdentity] = await deps.db
+  const [existingOwnerIdentity] = await deps.db
     .select({ externalId: identities.externalId })
     .from(identities)
     .where(and(eq(identities.userId, actor.id), eq(identities.provider, 'wecom')))
-  if (!ownerIdentity?.externalId) {
-    throw conflict('请先使用企业微信登录，再创建企业微信群')
+    .limit(1)
+
+  const requestedOwnerId = options?.ownerUserId?.trim() || undefined
+  const configuredOwnerId = deps.config.WECOM_OWNER_USER_ID?.trim() || undefined
+  const ownerUserId = requestedOwnerId ?? existingOwnerIdentity?.externalId ?? configuredOwnerId
+  if (!ownerUserId) {
+    throw conflict(
+      '请先使用企业微信登录，或直接填写群主企微 UserID（或在「桌面与通道设置」中配置 WECOM_OWNER_USER_ID），再创建企业微信群',
+    )
+  }
+
+  if (!existingOwnerIdentity?.externalId) {
+    await deps.db
+      .insert(identities)
+      .values({
+        id: newId(),
+        userId: actor.id,
+        provider: 'wecom',
+        externalId: ownerUserId,
+        displayName: actor.name,
+        createdAt: deps.now(),
+      })
+      .onConflictDoNothing()
   }
 
   const memberRows = await deps.db
@@ -139,9 +166,10 @@ export async function createManagedWecomGroup(
     .from(identities)
     .innerJoin(projectMembers, eq(projectMembers.userId, identities.userId))
     .where(and(eq(projectMembers.projectId, projectId), eq(identities.provider, 'wecom')))
-  const userIds = [...new Set([ownerIdentity.externalId, ...memberRows.map((row) => row.externalId)])].filter(Boolean)
+  const extraMembers = (options?.memberUserIds ?? []).map((id) => id.trim()).filter(Boolean)
+  const userIds = [...new Set([ownerUserId, ...extraMembers, ...memberRows.map((row) => row.externalId)])].filter(Boolean)
   const chatName = `${project.name} · Superagent`.slice(0, 64)
-  const { chatId } = await adapter.createChat({ name: chatName, ownerUserId: ownerIdentity.externalId, userIds })
+  const { chatId } = await adapter.createChat({ name: chatName, ownerUserId, userIds })
 
   await bindChannel(deps, projectId, actor, {
     provider: 'wecom',

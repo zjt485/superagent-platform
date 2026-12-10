@@ -19,6 +19,7 @@ export interface RunRoutineInput {
   triggerKey: string
   extraContext?: string
   events?: ProjectEventBus
+  deferEvents?: Array<{ projectId: string; type: 'routine.run'; payload: Record<string, unknown> }>
 }
 
 async function resolveTargetRoom(db: Database, routine: RoutineRow) {
@@ -84,15 +85,20 @@ export async function runRoutineNow(input: RunRoutineInput): Promise<{ triggerId
   const deduplicated = result.action !== 'queued'
   const triggerId = result.triggerId ?? ''
   if (!deduplicated && triggerId) {
-    const bus = input.events ?? defaultEventBus
-    bus.publish(routine.projectId, 'routine.run', {
+    const payload = {
       routineId: routine.id,
       name: routine.name,
       triggerId,
       botId: routine.botId,
       roomId: room?.id ?? null,
       at: now.toISOString(),
-    })
+    }
+    if (input.deferEvents) {
+      input.deferEvents.push({ projectId: routine.projectId, type: 'routine.run', payload })
+    } else {
+      const bus = input.events ?? defaultEventBus
+      bus.publish(routine.projectId, 'routine.run', payload)
+    }
   }
   return { triggerId, deduplicated }
 }
@@ -100,13 +106,15 @@ export async function runRoutineNow(input: RunRoutineInput): Promise<{ triggerId
 /**
  * Claim all due enabled Cron routines (`next_run_at <= now`) using
  * `FOR UPDATE SKIP LOCKED`, advance their `next_run_at`, and emit idempotent
- * `routine` triggers into the unified Core pipeline.
+ * `routine` triggers into the unified Core pipeline inside the same transaction.
  */
 export async function tickRoutines(options: TickRoutinesOptions): Promise<{ triggered: number }> {
   const at = options.now()
   const limit = options.limit ?? 20
+  const pendingEvents: Array<{ projectId: string; type: 'routine.run'; payload: Record<string, unknown> }> = []
 
-  const claimed = await options.db.transaction(async (tx) => {
+  const triggered = await options.db.transaction(async (tx) => {
+    const txDb = tx as unknown as Database
     const due = await tx
       .select()
       .from(routines)
@@ -122,7 +130,7 @@ export async function tickRoutines(options: TickRoutinesOptions): Promise<{ trig
       .limit(limit)
       .for('update', { skipLocked: true })
 
-    const picked: Array<{ routine: RoutineRow; slotKey: string }> = []
+    let count = 0
     for (const routine of due) {
       let nextRun: Date | null = null
       if (routine.cronExpr) {
@@ -142,21 +150,23 @@ export async function tickRoutines(options: TickRoutinesOptions): Promise<{ trig
           updatedAt: at,
         })
         .where(eq(routines.id, routine.id))
-      picked.push({ routine, slotKey })
+
+      const res = await runRoutineNow({
+        db: txDb,
+        routine,
+        now: at,
+        triggerKey: slotKey,
+        ...(options.events ? { events: options.events } : {}),
+        deferEvents: pendingEvents,
+      })
+      if (!res.deduplicated && res.triggerId) count += 1
     }
-    return picked
+    return count
   })
 
-  let triggered = 0
-  for (const item of claimed) {
-    const res = await runRoutineNow({
-      db: options.db,
-      routine: item.routine,
-      now: at,
-      triggerKey: item.slotKey,
-      ...(options.events ? { events: options.events } : {}),
-    })
-    if (!res.deduplicated && res.triggerId) triggered += 1
+  const bus = options.events ?? defaultEventBus
+  for (const ev of pendingEvents) {
+    bus.publish(ev.projectId, ev.type, ev.payload)
   }
   return { triggered }
 }

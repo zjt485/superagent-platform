@@ -61,9 +61,10 @@ export async function flushOutbox(deps: Deps, senders: Map<ChannelProvider, Outb
 }
 
 async function claim(deps: Deps, row: OutboxRow): Promise<OutboxRow | null> {
+  const leaseUntil = new Date(deps.now().getTime() + 60_000)
   const [claimed] = await deps.db
     .update(outboxEvents)
-    .set({ status: 'pending', attempts: sql`${outboxEvents.attempts} + 1` })
+    .set({ status: 'pending', attempts: sql`${outboxEvents.attempts} + 1`, nextAttemptAt: leaseUntil })
     .where(and(eq(outboxEvents.id, row.id), eq(outboxEvents.status, 'pending'), eq(outboxEvents.attempts, row.attempts)))
     .returning()
   return claimed ?? null

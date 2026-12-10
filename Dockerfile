@@ -36,9 +36,11 @@ COPY --from=build /app/server/public ./server/public
 COPY --from=build /app/server/drizzle ./server/drizzle
 RUN useradd --create-home --uid 10001 superagent \
  && mkdir -p /data/workspaces /data/logs \
- && chown -R superagent:superagent /data /app
+ && chown -R superagent:superagent /data
 USER superagent
 WORKDIR /app/server
 ENV WEB_DIST_DIR=./public
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+ CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "dist/index.js"]

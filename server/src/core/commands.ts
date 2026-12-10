@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull } from 'drizzle-orm'
 
 import type { Database } from '../db/client.js'
-import { actionApprovals, outboxEvents, sessionTurns, tickets, type TicketRow } from '../db/schema.js'
+import { actionApprovals, mandates, outboxEvents, sessionTurns, tickets, type TicketRow } from '../db/schema.js'
 import { newId } from '../domain/ids.js'
 import type { ParsedCommand } from '../domain/intake.js'
 import { atLeast, type MemberRole } from '../domain/status.js'
@@ -66,6 +66,8 @@ async function ticketsForThread(input: CoreCommandInput): Promise<TicketRow[]> {
 }
 
 async function reply(input: CoreCommandInput, ticketId: string | null, text: string): Promise<void> {
+  void ticketId
+  if (input.channelId === null) return
   await input.db
     .insert(outboxEvents)
     .values({
@@ -80,7 +82,6 @@ async function reply(input: CoreCommandInput, ticketId: string | null, text: str
       createdAt: input.at,
     })
     .onConflictDoNothing({ target: outboxEvents.dedupeKey })
-  void ticketId
 }
 
 /** Deterministic commands over the core ticket model. */
@@ -170,6 +171,10 @@ export async function handleCoreCommand(input: CoreCommandInput): Promise<CoreCo
       inputIds: [approval.id],
       at: input.at,
     })
+    await input.db
+      .update(tickets)
+      .set({ planApprovedAt: input.at, updatedAt: input.at })
+      .where(eq(tickets.id, ticket.id))
     await setTicketStage(input.db, ticket.id, nextStage('plan_review', { type: 'approve' }), input.at)
     await reply(input, ticket.id, `已批准 ${ticket.shortName ?? ticket.id} 的计划，下一回合继续。`)
     return { action: 'command', reply: 'approved' }
@@ -227,11 +232,19 @@ export async function handleCoreCommand(input: CoreCommandInput): Promise<CoreCo
 
   if (input.command.name === 'cancel') {
     if (!atLeast(input.role, 'maintainer')) return { action: 'ignored', reason: 'insufficient_role' }
+    await input.db
+      .update(mandates)
+      .set({ revokedAt: input.at })
+      .where(and(eq(mandates.ticketId, ticket.id), isNull(mandates.revokedAt)))
     await setTicketStage(input.db, ticket.id, 'cancelled', input.at)
     await input.db
       .update(sessionTurns)
       .set({ status: 'cancelled', endedAt: input.at })
       .where(and(eq(sessionTurns.ticketId, ticket.id), eq(sessionTurns.status, 'queued')))
+    await input.db
+      .update(sessionTurns)
+      .set({ cancelRequestedAt: input.at })
+      .where(and(eq(sessionTurns.ticketId, ticket.id), eq(sessionTurns.status, 'running')))
     await reply(input, ticket.id, `已取消 ${ticket.shortName ?? ticket.id}。`)
     return { action: 'command', reply: 'cancelled' }
   }

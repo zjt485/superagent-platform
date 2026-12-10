@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, inArray, like, sql } from 'drizzle-orm'
 import type { Deps } from './deps.js'
 import {
   channels,
@@ -49,11 +49,21 @@ export async function createProject(deps: Deps, creator: { id: string; name: str
   const name = input.name.trim()
   if (!name) throw conflict('项目名称不能为空')
   const base = slugify(input.slug ?? name)
+  const escapedBase = base.replace(/[\\%_]/g, '\\$&')
+  const existingSlugs = await deps.db
+    .select({ slug: projects.slug })
+    .from(projects)
+    .where(like(projects.slug, `${escapedBase}%`))
+  const usedSlugs = new Set(existingSlugs.map((row) => row.slug))
   let slug = base
-  for (let attempt = 2; attempt < 50; attempt += 1) {
-    const [existing] = await deps.db.select({ id: projects.id }).from(projects).where(eq(projects.slug, slug))
-    if (!existing) break
-    slug = `${base}-${attempt}`
+  if (usedSlugs.has(slug)) {
+    for (let attempt = 2; attempt < 1000; attempt += 1) {
+      const candidate = `${base}-${attempt}`
+      if (!usedSlugs.has(candidate)) {
+        slug = candidate
+        break
+      }
+    }
   }
 
   const projectId = newId()
@@ -118,26 +128,25 @@ export async function listProjects(deps: Deps, user: { id: string; isAdmin: bool
 
   if (projectRows.length === 0) return []
   const ids = projectRows.map((row) => row.id)
-  const repoRows = await deps.db.select().from(repos).where(inArray(repos.projectId, ids))
-  const channelRows = await deps.db
-    .select()
-    .from(channels)
-    .where(and(inArray(channels.projectId, ids), eq(channels.status, 'active')))
-  const ticketCounts = await deps.db
-    .select({ projectId: tickets.projectId, value: count() })
-    .from(tickets)
-    .where(and(inArray(tickets.projectId, ids), inArray(tickets.status, [...ACTIVE_TICKET_STATUSES])))
-    .groupBy(tickets.projectId)
-  const runCounts = await deps.db
-    .select({ projectId: sessionTurns.projectId, value: count() })
-    .from(sessionTurns)
-    .where(and(inArray(sessionTurns.projectId, ids), eq(sessionTurns.status, 'running'), eq(sessionTurns.kind, 'execute')))
-    .groupBy(sessionTurns.projectId)
-  const memberCounts = await deps.db
-    .select({ projectId: projectMembers.projectId, value: count() })
-    .from(projectMembers)
-    .where(inArray(projectMembers.projectId, ids))
-    .groupBy(projectMembers.projectId)
+  const [repoRows, channelRows, ticketCounts, runCounts, memberCounts] = await Promise.all([
+    deps.db.select().from(repos).where(inArray(repos.projectId, ids)),
+    deps.db.select().from(channels).where(and(inArray(channels.projectId, ids), eq(channels.status, 'active'))),
+    deps.db
+      .select({ projectId: tickets.projectId, value: count() })
+      .from(tickets)
+      .where(and(inArray(tickets.projectId, ids), inArray(tickets.status, [...ACTIVE_TICKET_STATUSES])))
+      .groupBy(tickets.projectId),
+    deps.db
+      .select({ projectId: sessionTurns.projectId, value: count() })
+      .from(sessionTurns)
+      .where(and(inArray(sessionTurns.projectId, ids), eq(sessionTurns.status, 'running'), eq(sessionTurns.kind, 'execute')))
+      .groupBy(sessionTurns.projectId),
+    deps.db
+      .select({ projectId: projectMembers.projectId, value: count() })
+      .from(projectMembers)
+      .where(inArray(projectMembers.projectId, ids))
+      .groupBy(projectMembers.projectId),
+  ])
 
   const repoByProject = new Map(repoRows.map((row) => [row.projectId, row]))
   const channelByProject = new Map(channelRows.map((row) => [row.projectId, row]))
@@ -542,8 +551,21 @@ export function sanitizeChannelConfig(
   }
   if (provider === 'wecom') {
     const webhookUrl = config.webhookUrl
-    if (typeof webhookUrl === 'string' && webhookUrl.length <= 2000 && /^https?:\/\//i.test(webhookUrl)) {
-      result.webhookUrl = webhookUrl
+    if (typeof webhookUrl === 'string' && webhookUrl.length <= 2000) {
+      try {
+        const parsed = new URL(webhookUrl)
+        if (
+          parsed.protocol === 'https:' &&
+          parsed.hostname === 'qyapi.weixin.qq.com' &&
+          parsed.pathname === '/cgi-bin/webhook/send' &&
+          !parsed.username &&
+          !parsed.password
+        ) {
+          result.webhookUrl = parsed.toString()
+        }
+      } catch {
+        // drop invalid webhookUrl
+      }
     }
   }
   if (typeof config.autoJoin === 'boolean') result.autoJoin = config.autoJoin
@@ -568,14 +590,16 @@ export async function bindChannel(
     .select()
     .from(channels)
     .where(and(eq(channels.provider, input.provider), eq(channels.externalChatId, externalChatId)))
-  if (existing && existing.projectId !== projectId) throw conflict('该群已绑定到其他项目')
+  if (existing && existing.projectId !== projectId && existing.status === 'active') {
+    throw conflict('该群已绑定到其他项目')
+  }
 
   await deps.db.transaction(async (tx) => {
     await tx
       .update(channels)
       .set({ status: 'disabled', updatedAt: deps.now() })
       .where(and(eq(channels.projectId, projectId), eq(channels.status, 'active')))
-    if (existing) {
+    if (existing && existing.projectId === projectId) {
       await tx
         .update(channels)
         .set({
@@ -586,6 +610,11 @@ export async function bindChannel(
         })
         .where(eq(channels.id, existing.id))
     } else {
+      if (existing) {
+        // Previously unbound (disabled) from another project: remove stale row so
+        // the unique (provider, externalChatId) index allows re-binding cleanly.
+        await tx.delete(channels).where(eq(channels.id, existing.id))
+      }
       await tx.insert(channels).values({
         id: newId(),
         projectId,

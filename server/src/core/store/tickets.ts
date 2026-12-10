@@ -1,4 +1,4 @@
-import { and, desc, eq, ne } from 'drizzle-orm'
+import { and, desc, eq, isNull, ne } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
 import { tickets, type TicketRow } from '../../db/schema.js'
@@ -81,12 +81,21 @@ export async function getTicketByShortName(
   return row
 }
 
-/** Tickets that are not done/cancelled, newest first. */
-export async function listLiveTickets(db: Database, projectId: string): Promise<TicketRow[]> {
+/** Tickets that are not done/cancelled, newest first (optionally scoped to a thread). */
+export async function listLiveTickets(
+  db: Database,
+  projectId: string,
+  scope?: { channelId: string | null; threadKey: string },
+): Promise<TicketRow[]> {
+  const conditions = [eq(tickets.projectId, projectId), ne(tickets.stage, 'done'), ne(tickets.stage, 'cancelled')]
+  if (scope) {
+    conditions.push(scope.channelId === null ? isNull(tickets.channelId) : eq(tickets.channelId, scope.channelId))
+    conditions.push(eq(tickets.threadKey, scope.threadKey))
+  }
   return db
     .select()
     .from(tickets)
-    .where(and(eq(tickets.projectId, projectId), ne(tickets.stage, 'done'), ne(tickets.stage, 'cancelled')))
+    .where(and(...conditions))
     .orderBy(desc(tickets.updatedAt))
 }
 

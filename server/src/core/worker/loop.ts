@@ -19,9 +19,12 @@ export interface CoreLoopOptions {
   now: () => Date
   intervalMs?: number
   maxRounds?: number
+  concurrency?: number
   leaseSeconds?: number
   reapIntervalMs?: number
   routineIntervalMs?: number
+  worktreeRoot?: string
+  keepWorkspaces?: boolean
   workspace?: WorkspaceProvider
   delivery?: DeliveryProvider
   sandbox?: SandboxProvider
@@ -31,6 +34,7 @@ export interface CoreLoopOptions {
   heartbeatMs?: number
   env?: Record<string, string>
   events?: ProjectEventBus
+  signal?: AbortSignal
   log?: Logger
 }
 
@@ -38,83 +42,162 @@ export interface CoreLoop {
   stop(): Promise<void>
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-/** Run Router sweeps and dispatch queued turns until stopped. */
+/** Run Router sweeps, Routines, Reaper, and concurrent Executor dispatchers until stopped. */
 export function startCoreLoop(options: CoreLoopOptions): CoreLoop {
-  let stopping = false
-  let completed = false
+  let stopping = Boolean(options.signal?.aborted)
   const intervalMs = options.intervalMs ?? 1000
   const reapIntervalMs = options.reapIntervalMs ?? 30_000
   const routineIntervalMs = options.routineIntervalMs ?? 15_000
-  let lastReapAt = 0
-  let lastRoutineAt = 0
+  const concurrency = Math.max(1, options.concurrency ?? 1)
 
-  const loop = async (): Promise<void> => {
-    while (!stopping) {
-      try {
-        const nowMs = options.now().getTime()
-        if (options.leaseSeconds !== undefined && nowMs - lastReapAt >= reapIntervalMs) {
-          lastReapAt = nowMs
-          await reapStaleCoreTurns({ db: options.db, now: options.now, leaseSeconds: options.leaseSeconds })
-        }
-        if (nowMs - lastRoutineAt >= routineIntervalMs) {
-          lastRoutineAt = nowMs
-          await tickRoutines({
-            db: options.db,
-            now: options.now,
-            ...(options.events ? { events: options.events } : {}),
-          })
-        }
-        const routed = await coreTick({
-          db: options.db,
-          model: options.model,
-          now: options.now,
-          maxThreads: 10,
-          ...(options.log ? { log: options.log } : {}),
-        })
-        if (routed.runs > 0 || routed.errors > 0) {
-          options.log?.info(routed, 'core router sweep')
-        }
-        let dispatched = 0
-        while (
-          !stopping &&
-          (await dispatchOnce({
-            db: options.db,
-            executor: options.executor,
-            now: options.now,
-            ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
-            ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
-            ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
-            ...(options.mcpClient === undefined ? {} : { mcpClient: options.mcpClient }),
-            ...(options.artifactsRoot === undefined ? {} : { artifactsRoot: options.artifactsRoot }),
-            ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-            ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
-            ...(options.env === undefined ? {} : { env: options.env }),
-            ...(options.events === undefined ? {} : { events: options.events }),
-            ...(options.log === undefined ? {} : { log: options.log }),
-          }))
-        ) {
-          dispatched += 1
-          options.log?.info({ dispatched }, 'core executor turn completed')
-          if (options.maxRounds !== undefined && dispatched >= options.maxRounds) break
-        }
-        if (routed.threads === 0 && dispatched === 0) await sleep(intervalMs)
-      } catch (error) {
-        options.log?.error({ err: error }, 'core worker loop error')
-        await sleep(intervalMs)
+  let routerRunning = false
+  let reapRunning = false
+  let routineRunning = false
+  const inFlightDispatches = new Set<Promise<void>>()
+
+  const onAbort = () => {
+    stopping = true
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+
+  const runRouterSweep = async () => {
+    if (stopping || routerRunning) return
+    routerRunning = true
+    try {
+      const routed = await coreTick({
+        db: options.db,
+        model: options.model,
+        now: options.now,
+        maxThreads: 10,
+        ...(options.log ? { log: options.log } : {}),
+      })
+      if (routed.runs > 0 || routed.errors > 0) {
+        options.log?.info(routed, 'core router sweep')
       }
+      if (!stopping && routed.runs > 0) {
+        fillDispatchSlots()
+      }
+    } catch (error) {
+      options.log?.error({ err: error }, 'core router sweep error')
+    } finally {
+      routerRunning = false
     }
   }
 
-  const promise = loop().finally(() => {
-    completed = true
-  })
+  const runReaperSweep = async () => {
+    if (stopping || reapRunning || options.leaseSeconds === undefined) return
+    reapRunning = true
+    try {
+      await reapStaleCoreTurns({
+        db: options.db,
+        now: options.now,
+        leaseSeconds: options.leaseSeconds,
+        ...(options.worktreeRoot !== undefined ? { worktreeRoot: options.worktreeRoot } : {}),
+        ...(options.keepWorkspaces !== undefined ? { keepWorkspaces: options.keepWorkspaces } : {}),
+      })
+    } catch (error) {
+      options.log?.error({ err: error }, 'core reaper sweep error')
+    } finally {
+      reapRunning = false
+    }
+  }
+
+  const runRoutineSweep = async () => {
+    if (stopping || routineRunning) return
+    routineRunning = true
+    try {
+      await tickRoutines({
+        db: options.db,
+        now: options.now,
+        ...(options.events ? { events: options.events } : {}),
+      })
+    } catch (error) {
+      options.log?.error({ err: error }, 'core routine sweep error')
+    } finally {
+      routineRunning = false
+    }
+  }
+
+  const dispatchWorker = async () => {
+    let dispatched = 0
+    while (!stopping) {
+      const ran = await dispatchOnce({
+        db: options.db,
+        executor: options.executor,
+        now: options.now,
+        ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
+        ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
+        ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
+        ...(options.mcpClient === undefined ? {} : { mcpClient: options.mcpClient }),
+        ...(options.artifactsRoot === undefined ? {} : { artifactsRoot: options.artifactsRoot }),
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.events === undefined ? {} : { events: options.events }),
+        ...(options.log === undefined ? {} : { log: options.log }),
+      })
+      if (!ran) break
+      dispatched += 1
+      options.log?.info({ dispatched }, 'core executor turn completed')
+      if (options.maxRounds !== undefined && dispatched >= options.maxRounds) break
+    }
+  }
+
+  const fillDispatchSlots = () => {
+    if (stopping) return
+    while (!stopping && inFlightDispatches.size < concurrency) {
+      const p = dispatchWorker()
+        .catch((error) => {
+          options.log?.error({ err: error }, 'core dispatcher worker error')
+        })
+        .finally(() => {
+          inFlightDispatches.delete(p)
+        })
+      inFlightDispatches.add(p)
+      if (inFlightDispatches.size >= concurrency) break
+      // Avoid launching multiple workers simultaneously until first slot is claimed or on next tick
+      break
+    }
+  }
+
+  // Trigger initial sweeps immediately.
+  void runReaperSweep()
+  void runRoutineSweep()
+  void runRouterSweep()
+  fillDispatchSlots()
+
+  const routerTimer = setInterval(() => {
+    void runRouterSweep()
+  }, intervalMs)
+
+  const dispatchTimer = setInterval(() => {
+    while (!stopping && inFlightDispatches.size < concurrency) {
+      const prevSize = inFlightDispatches.size
+      fillDispatchSlots()
+      if (inFlightDispatches.size === prevSize) break
+    }
+  }, intervalMs)
+
+  const reapTimer =
+    options.leaseSeconds !== undefined
+      ? setInterval(() => {
+          void runReaperSweep()
+        }, reapIntervalMs)
+      : null
+
+  const routineTimer = setInterval(() => {
+    void runRoutineSweep()
+  }, routineIntervalMs)
 
   return {
     async stop() {
       stopping = true
-      if (!completed) await promise
+      options.signal?.removeEventListener('abort', onAbort)
+      clearInterval(routerTimer)
+      clearInterval(dispatchTimer)
+      if (reapTimer !== null) clearInterval(reapTimer)
+      clearInterval(routineTimer)
+      await Promise.allSettled([...inFlightDispatches])
     },
   }
 }

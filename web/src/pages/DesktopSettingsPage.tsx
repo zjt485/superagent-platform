@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api, ApiError, type DesktopSettingsView, type DesktopSystemStatus } from '../api'
-import { Button, Card, ErrorNotice, Field, PageHeader, Spinner, StatCard, useAsync, useToast } from '../components'
+import { Badge, Button, Card, ErrorNotice, ErrorState, Field, PageHeader, Select, Spinner, StatCard, useAsync, useToast } from '../components'
+import { LLM_PRESETS, OnboardingWizard } from '../components/OnboardingWizard'
 import { getDesktopBridge } from '../desktop'
 
 function formatUptime(seconds: number): string {
@@ -20,6 +22,7 @@ interface ProbeState {
 const IDLE_PROBE: ProbeState = { busy: false, ok: null, message: null }
 
 export function DesktopSettingsPage() {
+  const navigate = useNavigate()
   const { notify } = useToast()
   const bridge = getDesktopBridge()
   const state = useAsync(async () => {
@@ -35,13 +38,17 @@ export function DesktopSettingsPage() {
     LLM_API_KEY: '',
     WECOM_BOT_ID: '',
     WECOM_BOT_SECRET: '',
-    WECOM_BOT_NAME: 'Grok Bot',
+    WECOM_BOT_NAME: 'Superagent',
     WECOM_OWNER_USER_ID: '',
     GITHUB_MODE: 'auto' as DesktopSettingsView['GITHUB_MODE'],
     GITHUB_TOKEN: '',
   })
 
+  const [presetId, setPresetId] = useState<'deepseek' | 'qwen' | 'openai' | 'custom'>('deepseek')
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1)
   const [saving, setSaving] = useState(false)
+  const [savingLlm, setSavingLlm] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const [requiresRestart, setRequiresRestart] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -60,15 +67,63 @@ export function DesktopSettingsPage() {
       LLM_API_KEY: '',
       WECOM_BOT_ID: s.WECOM_BOT_ID || '',
       WECOM_BOT_SECRET: '',
-      WECOM_BOT_NAME: s.WECOM_BOT_NAME || 'Grok Bot',
+      WECOM_BOT_NAME: s.WECOM_BOT_NAME || 'Superagent',
       WECOM_OWNER_USER_ID: s.WECOM_OWNER_USER_ID || '',
       GITHUB_MODE: s.GITHUB_MODE || 'auto',
       GITHUB_TOKEN: '',
     })
+    const matched = LLM_PRESETS.find((p) => p.id !== 'custom' && p.baseUrl === s.LLM_BASE_URL)
+    setPresetId(matched ? matched.id : 'custom')
   }, [state.data])
 
   const status: DesktopSystemStatus | undefined = state.data?.status
   const settings: DesktopSettingsView | undefined = state.data?.settings
+
+  const selectPreset = (id: 'deepseek' | 'qwen' | 'openai' | 'custom') => {
+    setPresetId(id)
+    const found = LLM_PRESETS.find((p) => p.id === id)
+    if (found && id !== 'custom') {
+      setForm((prev) => ({ ...prev, LLM_BASE_URL: found.baseUrl, LLM_MODEL: found.model }))
+    }
+  }
+
+  const saveQuickLlm = async () => {
+    setSavingLlm(true)
+    setLlmProbe(IDLE_PROBE)
+    try {
+      const payload: Record<string, string> = {
+        AGENT_RUNTIME: 'openai',
+        CORE_ROUTER: 'llm',
+        LLM_BASE_URL: form.LLM_BASE_URL.trim(),
+        LLM_MODEL: form.LLM_MODEL.trim(),
+      }
+      if (form.LLM_API_KEY.trim()) {
+        payload.LLM_API_KEY = form.LLM_API_KEY.trim()
+      }
+      const probe = await api.desktop.testLlm({
+        baseUrl: form.LLM_BASE_URL.trim() || undefined,
+        model: form.LLM_MODEL.trim() || undefined,
+        apiKey: form.LLM_API_KEY.trim() || undefined,
+      })
+      setLlmProbe({ busy: false, ok: probe.ok, message: probe.message })
+      if (!probe.ok) return
+
+      const res = await api.desktop.saveSettings(payload)
+      setRequiresRestart(res.requiresRestart)
+      if (bridge) {
+        await bridge.restartBackend()
+        setRequiresRestart(false)
+        notify('AI 模型配置已保存并立即生效', 'success')
+      } else {
+        notify('AI 模型配置已保存', 'success')
+      }
+      state.reload()
+    } catch (cause) {
+      setLlmProbe({ busy: false, ok: false, message: cause instanceof ApiError ? cause.message : '保存失败' })
+    } finally {
+      setSavingLlm(false)
+    }
+  }
 
   const saveAll = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -81,7 +136,7 @@ export function DesktopSettingsPage() {
         LLM_BASE_URL: form.LLM_BASE_URL.trim(),
         LLM_MODEL: form.LLM_MODEL.trim(),
         WECOM_BOT_ID: form.WECOM_BOT_ID.trim(),
-        WECOM_BOT_NAME: form.WECOM_BOT_NAME.trim() || 'Grok Bot',
+        WECOM_BOT_NAME: form.WECOM_BOT_NAME.trim() || 'Superagent',
         WECOM_OWNER_USER_ID: form.WECOM_OWNER_USER_ID.trim(),
         GITHUB_MODE: form.GITHUB_MODE,
       }
@@ -112,20 +167,6 @@ export function DesktopSettingsPage() {
       notify('重启后台失败，请手动重启桌面应用', 'danger')
     } finally {
       setRestarting(false)
-    }
-  }
-
-  const testLlm = async () => {
-    setLlmProbe({ busy: true, ok: null, message: null })
-    try {
-      const res = await api.desktop.testLlm({
-        baseUrl: form.LLM_BASE_URL.trim() || undefined,
-        model: form.LLM_MODEL.trim() || undefined,
-        apiKey: form.LLM_API_KEY.trim() || undefined,
-      })
-      setLlmProbe({ busy: false, ok: res.ok, message: res.message })
-    } catch (cause) {
-      setLlmProbe({ busy: false, ok: false, message: cause instanceof ApiError ? cause.message : '测试请求失败' })
     }
   }
 
@@ -162,11 +203,19 @@ export function DesktopSettingsPage() {
     )
   }
 
+  if (state.error && !state.data) {
+    return (
+      <Card>
+        <ErrorState message={state.error} onRetry={state.reload} />
+      </Card>
+    )
+  }
+
   return (
     <div className="stack-lg">
       <PageHeader
-        title="桌面端设置与通道"
-        subtitle="无需手动编辑 .env：在本机配置大模型、企业微信零穿透长连接与 GitHub Token。"
+        title="连接与设置"
+        subtitle="扫码绑定企业微信、选择 AI 模型，无需理解底层配置即可使用。"
         actions={
           requiresRestart && bridge ? (
             <Button variant="primary" loading={restarting} onClick={handleRestartBackend}>
@@ -181,35 +230,35 @@ export function DesktopSettingsPage() {
       {status ? (
         <div className="stats-row">
           <StatCard
-            label="运行时"
-            value={status.desktopMode ? 'Desktop 自托管' : 'Web 服务'}
-            hint={`端口 ${status.port} · 已运行 ${formatUptime(status.uptimeSeconds)}`}
+            label="运行状态"
+            value={status.desktopMode ? '本地桌面工作台' : 'Web 服务'}
+            hint={`已运行 ${formatUptime(status.uptimeSeconds)}`}
             tone="brand"
           />
           <StatCard
-            label="企业微信长连接"
-            value={status.wecom.wsConnected ? 'WS 已在线' : status.wecom.botConfigured ? '已配置待重连' : '未配置'}
-            hint={status.wecom.lastError || (status.wecom.botConfigured ? status.wecom.botName : '填写 Bot ID / Secret 即可零穿透接入')}
+            label="企业微信连接"
+            value={status.wecom.wsConnected ? '已在线' : status.wecom.botConfigured ? '连接中' : '未绑定'}
+            hint={status.wecom.lastError || (status.wecom.botConfigured ? status.wecom.botName : '点击下方扫码一键绑定')}
             tone={status.wecom.wsConnected ? 'success' : status.wecom.botConfigured ? 'warning' : 'neutral'}
           />
           <StatCard
-            label="大模型内核"
-            value={status.llm.configured ? status.llm.model || status.llm.runtime : '未配置密钥'}
-            hint={status.llm.baseUrl || status.llm.runtime}
+            label="AI 大脑"
+            value={status.llm.configured ? status.llm.model || status.llm.runtime : '未配置'}
+            hint={status.llm.configured ? '模型已就绪' : '请选择模型并填入 API Key'}
             tone={status.llm.configured ? 'success' : 'warning'}
           />
           <StatCard
-            label="GitHub 模式"
-            value={status.github.mode.toUpperCase()}
-            hint={status.github.configured ? '可直接创建分支与 PR' : '未配置 Token / App，仅本地 Git'}
-            tone={status.github.configured ? 'info' : 'neutral'}
+            label="企业负责人"
+            value={status.wecom.ownerUserId ? status.wecom.ownerUserId : '待自动关联'}
+            hint={status.wecom.ownerUserId ? '已绑定企微管理员' : '在企微给机器人发句「你好」自动识别'}
+            tone={status.wecom.ownerUserId ? 'info' : 'neutral'}
           />
         </div>
       ) : null}
 
       {requiresRestart ? (
         <div className="notice notice--info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <span>新配置已写入本机环境文件，重启后台服务后立即生效。</span>
+          <span>新配置已写入本机文件，重启后台服务后立即生效。</span>
           {bridge ? (
             <Button size="sm" variant="primary" loading={restarting} onClick={handleRestartBackend}>
               重启后台服务
@@ -218,61 +267,88 @@ export function DesktopSettingsPage() {
         </div>
       ) : null}
 
-      <form className="stack-lg" onSubmit={saveAll}>
-        <Card
-          title="1. 大模型推理接入（LLM）"
-          extra={
-            <Button type="button" size="sm" variant="subtle" loading={llmProbe.busy} onClick={testLlm}>
-              测试连通性
+      <Card
+        title="1. 企业微信连接"
+        extra={
+          status ? (
+            <Badge
+              tone={status.wecom.wsConnected ? 'success' : status.wecom.botConfigured ? 'warning' : 'neutral'}
+              label={status.wecom.wsConnected ? '已连接' : status.wecom.botConfigured ? '连接中' : '未绑定'}
+            />
+          ) : null
+        }
+      >
+        <div className="stack">
+          <p className="muted" style={{ margin: 0 }}>
+            用手机企业微信扫一下二维码即可自动创建机器人并连接本机电脑，无需公网 IP、域名或手动复制密钥。绑定后在企微里给机器人发一句「你好」即可自动绑定企业负责人身份。
+          </p>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <Button
+              type="button"
+              variant="primary"
+              onClick={() => {
+                setWizardStep(1)
+                setWizardOpen(true)
+              }}
+            >
+              {status?.wecom.botConfigured ? '扫码更换 / 重新绑定企业微信' : '扫码一键绑定企业微信'}
             </Button>
-          }
-        >
-          <div className="form-grid-2">
-            <Field label="运行时引擎" hint="推荐 openai（兼容 OpenAI / Grok / DeepSeek / Ollama 等协议）">
-              <select
-                className="input"
-                value={form.AGENT_RUNTIME}
-                onChange={(e) => setForm({ ...form, AGENT_RUNTIME: e.target.value as DesktopSettingsView['AGENT_RUNTIME'] })}
-              >
-                <option value="openai">openai（OpenAI 兼容协议）</option>
-                <option value="fake">fake（离线演示模式）</option>
-                <option value="command">command（外部 CLI 执行器）</option>
-              </select>
-            </Field>
-            <Field label="群聊路由模式" hint="llm 使用模型智能分派 Bot；rule 按规则与 @ 提及分派">
-              <select
-                className="input"
-                value={form.CORE_ROUTER}
-                onChange={(e) => setForm({ ...form, CORE_ROUTER: e.target.value as DesktopSettingsView['CORE_ROUTER'] })}
-              >
-                <option value="llm">llm（智能多 Bot 调度）</option>
-                <option value="rule">rule（规则调度）</option>
-              </select>
-            </Field>
-            <Field label="API Base URL" hint="例如 https://api.x.ai/v1、https://api.deepseek.com/v1 或本机 Ollama">
-              <input
-                className="input"
-                value={form.LLM_BASE_URL}
-                onChange={(e) => setForm({ ...form, LLM_BASE_URL: e.target.value })}
-                placeholder="https://api.openai.com/v1"
-              />
-            </Field>
-            <Field label="默认模型名称" hint="单个 Bot 也可在花名册里单独覆盖模型与密钥引用">
-              <input
-                className="input"
-                value={form.LLM_MODEL}
-                onChange={(e) => setForm({ ...form, LLM_MODEL: e.target.value })}
-                placeholder="grok-3 / gpt-4o / deepseek-chat"
-              />
-            </Field>
+            <Button type="button" variant="subtle" loading={wecomProbe.busy} onClick={testWecom}>
+              检测当前连接
+            </Button>
           </div>
+          {wecomProbe.message ? (
+            <div className={`notice ${wecomProbe.ok ? 'notice--success' : 'notice--danger'}`}>{wecomProbe.message}</div>
+          ) : null}
+        </div>
+      </Card>
+
+      <Card
+        title="2. AI 模型设置"
+        extra={
+          status?.llm.configured ? <Badge tone="success" label={status.llm.model || '已就绪'} /> : <Badge tone="warning" label="待配置" />
+        }
+      >
+        <div className="stack">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8 }}>
+            {LLM_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => selectPreset(preset.id)}
+                className={`btn ${presetId === preset.id ? 'btn--primary' : 'btn--subtle'}`}
+                style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '10px 12px', height: 'auto', textAlign: 'left' }}
+              >
+                <strong>{preset.label}</strong>
+                <span className="small" style={{ opacity: 0.8, fontWeight: 400 }}>{preset.hint}</span>
+              </button>
+            ))}
+          </div>
+
+          {presetId === 'custom' ? (
+            <div className="form-grid-2">
+              <Field label="API 地址 (Base URL)">
+                <input
+                  className="input"
+                  value={form.LLM_BASE_URL}
+                  onChange={(e) => setForm({ ...form, LLM_BASE_URL: e.target.value })}
+                  placeholder="https://api.deepseek.com/v1"
+                />
+              </Field>
+              <Field label="模型名称">
+                <input
+                  className="input"
+                  value={form.LLM_MODEL}
+                  onChange={(e) => setForm({ ...form, LLM_MODEL: e.target.value })}
+                  placeholder="deepseek-chat"
+                />
+              </Field>
+            </div>
+          ) : null}
+
           <Field
             label="API Key"
-            hint={
-              settings?.hasLlmApiKey
-                ? '已在本机保存密钥，留空表示保持现有密钥不变'
-                : '仅保存在你本机 .env 文件中，不会上传到任何第三方服务器'
-            }
+            hint={settings?.hasLlmApiKey ? '已在本机保存密钥；留空点击测试可验证现有密钥，或输入新密钥覆盖' : '仅保存在你本机 .env 文件中'}
           >
             <input
               type="password"
@@ -282,143 +358,171 @@ export function DesktopSettingsPage() {
               placeholder={settings?.hasLlmApiKey ? '已保存（如需更换请重新输入）' : 'sk-...'}
             />
           </Field>
+
+          <div style={{ display: 'flex', gap: 10 }}>
+            <Button type="button" variant="primary" loading={savingLlm} onClick={saveQuickLlm}>
+              测试并保存模型
+            </Button>
+          </div>
           {llmProbe.message ? (
             <div className={`notice ${llmProbe.ok ? 'notice--success' : 'notice--danger'}`}>{llmProbe.message}</div>
           ) : null}
-        </Card>
+        </div>
+      </Card>
 
-        <Card
-          title="2. 企业微信智能机器人（零公网 IP / 免内网穿透）"
-          extra={
-            <Button type="button" size="sm" variant="subtle" loading={wecomProbe.busy} onClick={testWecom}>
-              检测 WS 长连接
-            </Button>
-          }
-        >
-          <p className="muted" style={{ marginTop: 0 }}>
-            通过企业微信智能机器人 Outbound WebSocket 长连接主动连向腾讯服务器，家中闲置电脑无需公网 IP、无需域名或 ngrok，拉进群即可在群里 @ 机器人下发任务、查看 <code>/diff</code> 或执行 <code>/merge</code>。
-          </p>
-          <div className="form-grid-2">
-            <Field label="智能机器人 Bot ID" hint="在企业微信管理后台「安全与管理 → 智能机器人 → 长连接模式」获取">
-              <input
-                className="input"
-                value={form.WECOM_BOT_ID}
-                onChange={(e) => setForm({ ...form, WECOM_BOT_ID: e.target.value })}
-                placeholder="bot_..."
-              />
-            </Field>
-            <Field
-              label="Bot Secret"
-              hint={settings?.hasWecomBotSecret ? '已在本机保存 Secret，留空保持不变' : '智能机器人长连接密钥'}
-            >
-              <input
-                type="password"
-                className="input"
-                value={form.WECOM_BOT_SECRET}
-                onChange={(e) => setForm({ ...form, WECOM_BOT_SECRET: e.target.value })}
-                placeholder={settings?.hasWecomBotSecret ? '已保存（如需更换请重新输入）' : '输入 Secret'}
-              />
-            </Field>
-            <Field label="机器人展示名称">
-              <input
-                className="input"
-                value={form.WECOM_BOT_NAME}
-                onChange={(e) => setForm({ ...form, WECOM_BOT_NAME: e.target.value })}
-                placeholder="Grok Bot"
-              />
-            </Field>
-            <Field label="你的企微 UserID（自动提权）" hint="填入你在企业微信通讯录里的账号 ID，桌面端管理员将自动拥有群内 /approve /merge 权限">
-              <input
-                className="input"
-                value={form.WECOM_OWNER_USER_ID}
-                onChange={(e) => setForm({ ...form, WECOM_OWNER_USER_ID: e.target.value })}
-                placeholder="例如 ZhangSan"
-              />
-            </Field>
-          </div>
-          {wecomProbe.message ? (
-            <div className={`notice ${wecomProbe.ok ? 'notice--success' : 'notice--danger'}`}>{wecomProbe.message}</div>
-          ) : null}
-        </Card>
-
-        <Card
-          title="3. GitHub 仓库关联与 PR 合并（PAT 零配置推荐）"
-          extra={
-            <Button type="button" size="sm" variant="subtle" loading={githubProbe.busy} onClick={testGithub}>
-              验证 Token
-            </Button>
-          }
-        >
-          <div className="form-grid-2">
-            <Field label="GitHub 接入模式" hint="家中自部署推荐 auto 或 pat（仅需一个 Personal Access Token，无需注册 GitHub App）">
-              <select
-                className="input"
-                value={form.GITHUB_MODE}
-                onChange={(e) => setForm({ ...form, GITHUB_MODE: e.target.value as DesktopSettingsView['GITHUB_MODE'] })}
-              >
-                <option value="auto">auto（自动优先 App / PAT）</option>
-                <option value="pat">pat（Personal Access Token）</option>
-                <option value="app">app（GitHub App）</option>
-                <option value="mock">mock（仅模拟）</option>
-              </select>
-            </Field>
-            <Field
-              label="GitHub Personal Access Token"
-              hint={settings?.hasGithubToken ? '已保存 Token，留空保持不变' : '需要 repo 权限，用于自动创建分支、发起 PR 与合并 PR'}
-            >
-              <input
-                type="password"
-                className="input"
-                value={form.GITHUB_TOKEN}
-                onChange={(e) => setForm({ ...form, GITHUB_TOKEN: e.target.value })}
-                placeholder={settings?.hasGithubToken ? '已保存（如需更换请重新输入）' : 'ghp_... / github_pat_...'}
-              />
-            </Field>
-          </div>
-          {githubProbe.message ? (
-            <div className={`notice ${githubProbe.ok ? 'notice--success' : 'notice--danger'}`}>{githubProbe.message}</div>
-          ) : null}
-        </Card>
-
-        {status ? (
-          <Card title="本机数据与目录">
-            <div className="kv-list">
-              <div>
-                <span>配置文件 (.env)</span>
-                <code className="mono">{status.envFile}</code>
-              </div>
-              <div>
-                <span>嵌入式数据库 (PGlite)</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <code className="mono">{status.pgliteDir}</code>
-                  {bridge ? (
-                    <Button type="button" size="sm" variant="subtle" onClick={() => void bridge.openFolder(status.pgliteDir)}>
-                      打开文件夹
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-              <div>
-                <span>Agent 沙盒工作区</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <code className="mono">{status.workspacesDir}</code>
-                  {bridge ? (
-                    <Button type="button" size="sm" variant="subtle" onClick={() => void bridge.openFolder(status.workspacesDir)}>
-                      打开文件夹
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
+      <details>
+        <summary className="small muted" style={{ cursor: 'pointer', padding: '6px 0' }}>
+          开发者高级配置（手动填写 Bot ID / Secret、自建应用、GitHub Token 与本机目录）
+        </summary>
+        <form className="stack-lg" style={{ marginTop: 14 }} onSubmit={saveAll}>
+          <Card title="高级运行时与模型参数">
+            <div className="form-grid-2">
+              <Field label="运行时引擎 (AGENT_RUNTIME)">
+                <Select
+                  ariaLabel="运行时引擎"
+                  value={form.AGENT_RUNTIME}
+                  onChange={(value) => setForm({ ...form, AGENT_RUNTIME: value as DesktopSettingsView['AGENT_RUNTIME'] })}
+                  options={[
+                    { value: 'openai', label: 'openai（OpenAI 兼容协议）' },
+                    { value: 'fake', label: 'fake（离线演示模式）' },
+                    { value: 'command', label: 'command（外部 CLI 执行器）' },
+                  ]}
+                />
+              </Field>
+              <Field label="群聊路由模式 (CORE_ROUTER)">
+                <Select
+                  ariaLabel="群聊路由模式"
+                  value={form.CORE_ROUTER}
+                  onChange={(value) => setForm({ ...form, CORE_ROUTER: value as DesktopSettingsView['CORE_ROUTER'] })}
+                  options={[
+                    { value: 'llm', label: 'llm（智能多 Bot 调度）' },
+                    { value: 'rule', label: 'rule（规则调度）' },
+                  ]}
+                />
+              </Field>
+              <Field label="API Base URL">
+                <input className="input" value={form.LLM_BASE_URL} onChange={(e) => setForm({ ...form, LLM_BASE_URL: e.target.value })} />
+              </Field>
+              <Field label="默认模型名称">
+                <input className="input" value={form.LLM_MODEL} onChange={(e) => setForm({ ...form, LLM_MODEL: e.target.value })} />
+              </Field>
             </div>
           </Card>
-        ) : null}
 
-        <div className="page-footer-bar">
-          <Button type="submit" variant="primary" loading={saving}>
-            保存全部设置到本地
-          </Button>
-        </div>
-      </form>
+          <Card title="企业微信底层凭据（手动覆盖）">
+            <div className="form-grid-2">
+              <Field label="WECOM_BOT_ID">
+                <input className="input" value={form.WECOM_BOT_ID} onChange={(e) => setForm({ ...form, WECOM_BOT_ID: e.target.value })} placeholder="bot_..." />
+              </Field>
+              <Field label="WECOM_BOT_SECRET" hint={settings?.hasWecomBotSecret ? '已保存，留空保持不变' : undefined}>
+                <input
+                  type="password"
+                  className="input"
+                  value={form.WECOM_BOT_SECRET}
+                  onChange={(e) => setForm({ ...form, WECOM_BOT_SECRET: e.target.value })}
+                  placeholder={settings?.hasWecomBotSecret ? '已保存' : '输入 Secret'}
+                />
+              </Field>
+              <Field label="WECOM_BOT_NAME">
+                <input className="input" value={form.WECOM_BOT_NAME} onChange={(e) => setForm({ ...form, WECOM_BOT_NAME: e.target.value })} />
+              </Field>
+              <Field label="WECOM_OWNER_USER_ID">
+                <input className="input" value={form.WECOM_OWNER_USER_ID} onChange={(e) => setForm({ ...form, WECOM_OWNER_USER_ID: e.target.value })} />
+              </Field>
+            </div>
+          </Card>
+
+          <Card
+            title="GitHub 仓库关联与 PR 合并"
+            extra={
+              <Button type="button" size="sm" variant="subtle" loading={githubProbe.busy} onClick={testGithub}>
+                验证 Token
+              </Button>
+            }
+          >
+            <div className="form-grid-2">
+              <Field label="GitHub 接入模式">
+                <Select
+                  ariaLabel="GitHub 接入模式"
+                  value={form.GITHUB_MODE}
+                  onChange={(value) => setForm({ ...form, GITHUB_MODE: value as DesktopSettingsView['GITHUB_MODE'] })}
+                  options={[
+                    { value: 'auto', label: 'auto（自动优先 App / PAT）' },
+                    { value: 'pat', label: 'pat（Personal Access Token）' },
+                    { value: 'app', label: 'app（GitHub App）' },
+                    { value: 'mock', label: 'mock（仅模拟）' },
+                  ]}
+                />
+              </Field>
+              <Field label="GitHub Personal Access Token" hint={settings?.hasGithubToken ? '已保存 Token，留空保持不变' : undefined}>
+                <input
+                  type="password"
+                  className="input"
+                  value={form.GITHUB_TOKEN}
+                  onChange={(e) => setForm({ ...form, GITHUB_TOKEN: e.target.value })}
+                  placeholder={settings?.hasGithubToken ? '已保存' : 'ghp_...'}
+                />
+              </Field>
+            </div>
+            {githubProbe.message ? (
+              <div className={`notice ${githubProbe.ok ? 'notice--success' : 'notice--danger'}`}>{githubProbe.message}</div>
+            ) : null}
+          </Card>
+
+          {status ? (
+            <Card title="本机数据与目录">
+              <div className="kv-list">
+                <div>
+                  <span>配置文件 (.env)</span>
+                  <code className="mono">{status.envFile ?? '—'}</code>
+                </div>
+                <div>
+                  <span>嵌入式数据库 (PGlite)</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <code className="mono">{status.pgliteDir ?? '—'}</code>
+                    {bridge && status.pgliteDir ? (
+                      <Button type="button" size="sm" variant="subtle" onClick={() => status.pgliteDir && void bridge.openFolder(status.pgliteDir)}>
+                        打开文件夹
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                <div>
+                  <span>Agent 沙盒工作区</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <code className="mono">{status.workspacesDir ?? '—'}</code>
+                    {bridge && status.workspacesDir ? (
+                      <Button type="button" size="sm" variant="subtle" onClick={() => status.workspacesDir && void bridge.openFolder(status.workspacesDir)}>
+                        打开文件夹
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </Card>
+          ) : null}
+
+          <div className="page-footer-bar">
+            <Button type="submit" variant="primary" loading={saving}>
+              保存全部高级设置
+            </Button>
+          </div>
+        </form>
+      </details>
+
+      {status ? (
+        <OnboardingWizard
+          open={wizardOpen}
+          status={status}
+          initialStep={wizardStep}
+          onClose={() => setWizardOpen(false)}
+          onCompleted={() => state.reload()}
+          onCreateFirstProject={() => {
+            setWizardOpen(false)
+            navigate('/?new=1')
+          }}
+        />
+      ) : null}
     </div>
   )
 }

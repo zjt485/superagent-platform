@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { bindChannel, channelByExternalChat, projectBySlug } from './projects.js'
 import { getMembership } from './access.js'
+import { loginWithIdentity } from './auth.js'
 import { notifications } from './notifications.js'
 import { audit } from './audit.js'
 import { newId } from '../domain/ids.js'
@@ -11,6 +12,7 @@ import {
   channels,
   identities,
   messages,
+  projectMembers,
   projects,
   users,
   webhookDeliveries,
@@ -189,7 +191,29 @@ export async function ingestInboundEvent(ctx: CoreContext, event: InboundEvent):
       results.push({ action: 'ignored', reason: 'not_project_chat' })
       continue
     }
-    const userId = await identityUserId(ctx, message.provider, message.sender.externalId)
+    let userId = await identityUserId(ctx, message.provider, message.sender.externalId)
+    if (ctx.config.DESKTOP_MODE && message.provider === 'wecom' && !message.sender.isBot && project.status === 'active') {
+      if (userId === null) {
+        const employee = await loginWithIdentity(ctx, 'wecom', {
+          externalId: message.sender.externalId,
+          name: message.sender.name ?? message.sender.externalId,
+        })
+        userId = employee.id
+      }
+      const existingRole = await getMembership(ctx, project.id, userId)
+      if (existingRole === null) {
+        await ctx.db
+          .insert(projectMembers)
+          .values({
+            id: newId(),
+            projectId: project.id,
+            userId,
+            role: 'member',
+            joinedAt: ctx.now(),
+          })
+          .onConflictDoNothing()
+      }
+    }
     const threadKey = threadKeyFor(message)
     const stored = await insertMessage(ctx, channel, message, userId, threadKey)
     if (stored.duplicate) {

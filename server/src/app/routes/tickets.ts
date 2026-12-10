@@ -7,7 +7,7 @@ import { approveTicketPlan, createConsoleTicket, getTicketDiff, mergeTicketDeliv
 import { listTicketsView, ticketDetailView, runDetailView } from '../../core/views.js'
 import { channels, tickets } from '../../db/schema.js'
 import { and, eq } from 'drizzle-orm'
-import { forbidden, notFound } from '../../errors.js'
+import { badRequest, forbidden, notFound } from '../../errors.js'
 import { parsePolicy } from '../../domain/policy.js'
 import { TICKET_STATUSES } from '../../domain/status.js'
 
@@ -156,9 +156,11 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: AppContext): voi
     const user = requireUser(request)
     const projectId = queryOf(request).projectId
     if (!projectId) throw forbidden('缺少 projectId')
-    await requireProjectAccess(ctx, projectId, user.id, user.isAdmin)
+    const parsedProjectId = z.string().uuid().safeParse(projectId)
+    if (!parsedProjectId.success) throw badRequest('projectId 参数不合法')
+    await requireProjectAccess(ctx, parsedProjectId.data, user.id, user.isAdmin)
     const query = parseQuery(listQuerySchema, request)
-    return await listTicketsView(ctx, projectId, { ...query, ...(query.q ? { query: query.q } : {}) })
+    return await listTicketsView(ctx, parsedProjectId.data, { ...query, ...(query.q ? { query: query.q } : {}) })
   })
 
   app.get('/v1/tickets/:id', async (request) => {

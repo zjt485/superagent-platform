@@ -45,7 +45,10 @@ export async function listTicketsView(deps: Deps, projectId: string, filter: Tic
   if (filter.status) conditions.push(eq(tickets.status, filter.status))
   if (filter.stage) conditions.push(eq(tickets.stage, filter.stage))
   if (filter.requesterId) conditions.push(eq(tickets.requesterId, filter.requesterId))
-  if (filter.query) conditions.push(like(tickets.title, `%${filter.query}%`))
+  if (filter.query) {
+    const escaped = filter.query.replace(/[\\%_]/g, '\\$&')
+    conditions.push(like(tickets.title, `%${escaped}%`))
+  }
   const limit = Math.min(filter.limit ?? 30, 100)
   const [rows, [total]] = await Promise.all([
     deps.db

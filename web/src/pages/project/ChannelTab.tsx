@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, ApiError, type ChannelProvider } from '../../api'
-import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Field, Spinner, useAsync, useToast } from '../../components'
-import { PROVIDER_LABELS, formatDate } from '../../format'
+import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Field, Select, Spinner, useAsync, useToast } from '../../components'
+import { PROVIDER_LABELS, formatDate, safeUrl } from '../../format'
 import type { ProjectTabProps } from './types'
 import { isOwner } from './types'
 
@@ -85,8 +85,8 @@ export function ChannelTab({ project, role }: ProjectTabProps) {
         title="当前绑定"
         extra={active ? <Badge status="active" label="已绑定" /> : <Badge tone="warning" label="未绑定" />}
       >
-        {state.loading ? <Spinner label="正在加载绑定…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载绑定…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && !active ? (
           <EmptyState title="尚未绑定 IM 群" hint="一个项目绑定一个主群。也可以让 Owner 在群里发送 @bot /bind <项目标识> 完成绑定。" />
         ) : null}
@@ -121,24 +121,30 @@ export function ChannelTab({ project, role }: ProjectTabProps) {
                     : '展示群二维码 / 邀请链接'}
                 </dd>
               </div>
-              {activeJoinUrl ? (
-                <div>
-                  <dt>群入口</dt>
-                  <dd>
-                    <a href={activeJoinUrl} target="_blank" rel="noreferrer">
-                      打开项目群 ↗
-                    </a>
-                  </dd>
-                </div>
-              ) : null}
-              {activeQr ? (
-                <div style={{ alignItems: 'center' }}>
-                  <dt>群二维码</dt>
-                  <dd>
-                    <img src={activeQr} alt="项目群二维码" style={{ width: 132, padding: 6, borderRadius: 8, background: '#fff' }} />
-                  </dd>
-                </div>
-              ) : null}
+              {(() => {
+                const safeJoin = safeUrl(activeJoinUrl)
+                return safeJoin ? (
+                  <div>
+                    <dt>群入口</dt>
+                    <dd>
+                      <a href={safeJoin} target="_blank" rel="noopener noreferrer">
+                        打开项目群 ↗
+                      </a>
+                    </dd>
+                  </div>
+                ) : null
+              })()}
+              {(() => {
+                const safeQr = safeUrl(activeQr, true)
+                return safeQr ? (
+                  <div style={{ alignItems: 'center' }}>
+                    <dt>群二维码</dt>
+                    <dd>
+                      <img src={safeQr} alt="项目群二维码" style={{ width: 132, padding: 6, borderRadius: 8, background: '#fff' }} />
+                    </dd>
+                  </div>
+                ) : null
+              })()}
             </dl>
             {owner ? (
               <div className="form-actions">
@@ -170,19 +176,20 @@ export function ChannelTab({ project, role }: ProjectTabProps) {
         <Card title="绑定一个新的群">
           <div className="form-stack">
             <Field label="IM 平台">
-              <select
-                className="select"
+              <Select
+                ariaLabel="IM 平台"
                 value={provider}
-                onChange={(event) => {
-                  const next = event.target.value as ChannelProvider
+                onChange={(value) => {
+                  const next = value as ChannelProvider
                   setProvider(next)
                   // WeCom auto-join only works for app-created chats.
                   setAutoJoin(next === 'feishu')
                 }}
-              >
-                <option value="feishu">飞书</option>
-                <option value="wecom">企业微信</option>
-              </select>
+                options={[
+                  { value: 'feishu', label: '飞书' },
+                  { value: 'wecom', label: '企业微信' },
+                ]}
+              />
             </Field>
             <Field label="群 Chat ID" hint={provider === 'feishu' ? '飞书群设置中可复制 chat_id，或由机器人收到的回调里获取。' : '企业微信群 chatid；若使用群机器人 Webhook，可只填群标识并配置 Webhook 地址。'}>
               <input className="input" value={chatId} onChange={(event) => setChatId(event.target.value)} placeholder={provider === 'feishu' ? 'oc_xxxxxxxx' : 'oc_xxxxxxxx'} />

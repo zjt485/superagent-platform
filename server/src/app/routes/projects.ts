@@ -3,7 +3,7 @@ import { projectMembers } from '../../db/schema.js'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
-import { parseBody, parseQuery, pathParam, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
+import { parseBody, parseQuery, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
 import {
   addMemberByIdentity,
   addMemberByUserId,
@@ -117,8 +117,8 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: AppContext): vo
     const user = requireUser(request)
     const projectId = uuidParam(request)
     const body = parseBody(updateProjectSchema, request)
-    const before = await getProjectRow(ctx, projectId)
-    const beforeVersion = policyVersion(parsePolicy(before.policyJson))
+    const access = await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'maintainer')
+    const beforeVersion = policyVersion(parsePolicy(access.project.policyJson))
     await updateProject(ctx, projectId, user, body)
     if (body.policy !== undefined) {
       const after = await getProjectRow(ctx, projectId)
@@ -155,7 +155,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: AppContext): vo
   app.patch('/v1/projects/:id/members/:userId', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
-    const userId = pathParam(request, 'userId')
+    const userId = uuidParam(request, 'userId')
     const body = parseBody(z.object({ role: z.enum(['owner', 'maintainer', 'member', 'viewer']) }), request)
     await changeMemberRole(ctx, projectId, user, userId, body.role)
     return { items: await listMembers(ctx, projectId) }
@@ -164,7 +164,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: AppContext): vo
   app.delete('/v1/projects/:id/members/:userId', async (request, reply) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
-    await removeMember(ctx, projectId, user, pathParam(request, 'userId'))
+    await removeMember(ctx, projectId, user, uuidParam(request, 'userId'))
     reply.code(204)
     return null
   })
@@ -239,7 +239,8 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: AppContext): vo
     const user = requireUser(request)
     const query = queryOf(request).q?.trim() ?? ''
     if (!query) return { items: [] }
-    const pattern = `%${query.slice(0, 80)}%`
+    const escaped = query.slice(0, 80).replace(/[\\%_]/g, '\\$&')
+    const pattern = `%${escaped}%`
     const match = or(ilike(users.name, pattern), ilike(users.email, pattern))
     if (user.isAdmin) {
       const rows = await ctx.db

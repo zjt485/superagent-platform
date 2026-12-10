@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../../api'
-import { Badge, Button, Card, EmptyState, ErrorNotice, ErrorState, Field, Icon, Modal, Spinner, useAsync, useToast } from '../../components'
+import { Badge, Button, Card, EmptyState, ErrorNotice, ErrorState, Field, Icon, Modal, Select, Spinner, useAsync, useToast } from '../../components'
 import { labelOf, relativeTime } from '../../format'
 import type { ProjectTabProps } from './types'
 
@@ -61,14 +61,21 @@ export function TicketsTab({ project, role }: ProjectTabProps) {
   return (
     <>
       <div className="filters">
-        <select className="select" value={status} onChange={(event) => { setStatus(event.target.value); setPage(0) }}>
-          <option value="">全部状态</option>
-          {['new', 'triaged', 'planned', 'running', 'waiting_review', 'done', 'failed', 'cancelled'].map((value) => (
-            <option key={value} value={value}>
-              {labelOf(value)}
-            </option>
-          ))}
-        </select>
+        <Select
+          ariaLabel="按状态筛选工单"
+          value={status}
+          onChange={(value) => {
+            setStatus(value)
+            setPage(0)
+          }}
+          options={[
+            { value: '', label: '全部状态' },
+            ...['new', 'triaged', 'planned', 'running', 'waiting_review', 'done', 'failed', 'cancelled'].map((value) => ({
+              value,
+              label: labelOf(value),
+            })),
+          ]}
+        />
         <input
           className="input"
           placeholder="搜索标题"
@@ -98,8 +105,8 @@ export function TicketsTab({ project, role }: ProjectTabProps) {
       </div>
 
       <Card>
-        {state.loading ? <Spinner label="正在加载工单…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载工单…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && !state.error && items.length === 0 ? (
           <EmptyState
             title="没有符合条件的工单"
@@ -138,7 +145,7 @@ export function TicketsTab({ project, role }: ProjectTabProps) {
                       <td>
                         <Badge status={ticket.stage ?? ticket.status} label={labelOf(ticket.stage ?? ticket.status)} />
                       </td>
-                      <td className="small muted">{ticket.priority}</td>
+                      <td className="small muted">{labelOf(ticket.priority)}</td>
                       <td>{ticket.requesterName ?? '—'}</td>
                       <td className="small muted">{relativeTime(ticket.updatedAt)}</td>
                       <td className="table__actions">
@@ -191,12 +198,17 @@ export function TicketsTab({ project, role }: ProjectTabProps) {
             <textarea className="textarea" value={body} onChange={(event) => setBody(event.target.value)} maxLength={20000} placeholder="要解决什么问题？验收标准是什么？" autoFocus />
           </Field>
           <Field label="优先级">
-            <select className="select" value={priority} onChange={(event) => setPriority(event.target.value)}>
-              <option value="low">低</option>
-              <option value="normal">普通</option>
-              <option value="high">高</option>
-              <option value="urgent">紧急</option>
-            </select>
+            <Select
+              ariaLabel="工单优先级"
+              value={priority}
+              onChange={setPriority}
+              options={[
+                { value: 'low', label: '低' },
+                { value: 'normal', label: '普通' },
+                { value: 'high', label: '高' },
+                { value: 'urgent', label: '紧急' },
+              ]}
+            />
           </Field>
           <ErrorNotice message={error} />
           {!canCreate ? <div className="notice notice--warning">当前项目状态或你的角色不允许新建工单。</div> : null}

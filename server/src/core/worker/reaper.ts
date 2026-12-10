@@ -1,19 +1,26 @@
-import { and, eq, lt, sql } from 'drizzle-orm'
+import { existsSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { and, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
-import { agentSessions, outboxEvents, sessionTurns, tickets } from '../../db/schema.js'
+import { actionApprovals, agentSessions, outboxEvents, repos, sessionTurns, tickets } from '../../db/schema.js'
 import { newId } from '../../domain/ids.js'
 import { setTicketStage } from '../store/tickets.js'
+import { removeTicketWorktree } from './worktree.js'
 
 export interface ReapCoreTurnsOptions {
   db: Database
   now: () => Date
   leaseSeconds?: number
+  worktreeRoot?: string
+  keepWorkspaces?: boolean
 }
 
 /**
- * Mark running core turns whose heartbeat expired as `timeout`, release their
- * sessions, and move their tickets to `failed` with an outbox notification.
+ * Mark running core turns whose heartbeat expired as `timeout`, expire stale
+ * pending action approvals, clean up old terminal ticket worktrees when
+ * `!keepWorkspaces`, and move affected tickets to `failed`.
  */
 export async function reapStaleCoreTurns(options: ReapCoreTurnsOptions): Promise<number> {
   const at = options.now()
@@ -72,6 +79,67 @@ export async function reapStaleCoreTurns(options: ReapCoreTurnsOptions): Promise
             .onConflictDoNothing({ target: outboxEvents.dedupeKey })
         }
       }
+    }
+  }
+
+  // Expire stale pending tool approvals past their expiresAt deadline.
+  const expiredApprovals = await options.db
+    .select()
+    .from(actionApprovals)
+    .where(and(eq(actionApprovals.status, 'pending'), isNotNull(actionApprovals.expiresAt), lt(actionApprovals.expiresAt, at)))
+    .limit(50)
+
+  for (const approval of expiredApprovals) {
+    const [marked] = await options.db
+      .update(actionApprovals)
+      .set({ status: 'expired' })
+      .where(and(eq(actionApprovals.id, approval.id), eq(actionApprovals.status, 'pending')))
+      .returning()
+    if (!marked) continue
+
+    await options.db
+      .update(sessionTurns)
+      .set({ status: 'timeout', error: '操作审批超时已过期', endedAt: at })
+      .where(and(eq(sessionTurns.id, approval.turnId), eq(sessionTurns.status, 'waiting_approval')))
+
+    const [ticket] = await options.db.select().from(tickets).where(eq(tickets.id, approval.ticketId))
+    if (ticket && ticket.stage === 'waiting_approval') {
+      await setTicketStage(options.db, ticket.id, 'failed', at)
+    }
+  }
+
+  // Clean up old terminal ticket worktrees when KEEP_WORKSPACES is false.
+  if (options.worktreeRoot && options.keepWorkspaces === false) {
+    const worktreeCutoff = new Date(at.getTime() - 24 * 3_600_000)
+    const oldTickets = await options.db
+      .select({
+        id: tickets.id,
+        projectId: tickets.projectId,
+        worktreePath: tickets.worktreePath,
+      })
+      .from(tickets)
+      .where(
+        and(
+          inArray(tickets.stage, ['done', 'cancelled']),
+          isNotNull(tickets.worktreePath),
+          lt(tickets.endedAt, worktreeCutoff),
+        ),
+      )
+      .limit(20)
+
+    for (const item of oldTickets) {
+      if (!item.worktreePath || !existsSync(item.worktreePath)) {
+        await options.db.update(tickets).set({ worktreePath: null }).where(eq(tickets.id, item.id))
+        continue
+      }
+      const [repo] = await options.db.select().from(repos).where(eq(repos.projectId, item.projectId))
+      const mirrorDir = join(options.worktreeRoot, 'projects', item.projectId, 'repo.git')
+      if (repo && existsSync(mirrorDir)) {
+        await removeTicketWorktree({ mirrorDir, worktreeDir: item.worktreePath, force: true }).catch(() => {})
+      } else {
+        await rm(item.worktreePath, { recursive: true, force: true }).catch(() => {})
+      }
+      await options.db.update(tickets).set({ worktreePath: null }).where(eq(tickets.id, item.id))
     }
   }
 

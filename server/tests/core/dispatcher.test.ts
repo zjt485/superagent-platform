@@ -193,4 +193,28 @@ describe('core dispatcher', () => {
     const [stored] = await handle.db.select().from(tickets).where(eq(tickets.id, ticket.id))
     expect(stored?.stage).toBe('review')
   })
+
+  it('automatically queues a continuation turn when executor reports progress', async () => {
+    const { ticket } = await seedTurn()
+
+    const first = await dispatchOnce({
+      db: handle.db,
+      executor: new FakeExecutor(() => ({ status: 'progress', summary: 'halfway done' })),
+      now: () => new Date('2026-11-22T00:05:00Z'),
+    })
+    expect(first).toBe(true)
+
+    const [mid] = await handle.db.select().from(tickets).where(eq(tickets.id, ticket.id))
+    expect(mid?.stage).toBe('working')
+
+    const second = await dispatchOnce({
+      db: handle.db,
+      executor: new FakeExecutor(() => ({ status: 'ready', summary: 'all done', changedFiles: ['a.rs'] })),
+      now: () => new Date('2026-11-22T00:06:00Z'),
+    })
+    expect(second).toBe(true)
+
+    const [done] = await handle.db.select().from(tickets).where(eq(tickets.id, ticket.id))
+    expect(done?.stage).toBe('review')
+  })
 })

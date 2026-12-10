@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { api, ApiError, type Member } from '../../api'
-import { Avatar, Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Field, Icon, Modal, RoleBadge, Spinner, useAsync, useToast } from '../../components'
+import { Avatar, Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Field, Icon, Modal, RoleBadge, Select, Spinner, useAsync, useToast } from '../../components'
 import { ROLE_LABELS, formatDate } from '../../format'
 import type { ProjectTabProps } from './types'
 import { isOwner } from './types'
@@ -77,8 +77,8 @@ export function MembersTab({ project, role }: ProjectTabProps) {
       </div>
 
       <Card>
-        {state.loading ? <Spinner label="正在加载成员…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载成员…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && !state.error && items.length === 0 ? <EmptyState title="还没有成员" /> : null}
         {items.length > 0 ? (
           <div className="table-wrap">
@@ -107,13 +107,17 @@ export function MembersTab({ project, role }: ProjectTabProps) {
                     <td className="small muted">{member.identities ?? '—'}</td>
                     <td>
                       {owner && member.role !== 'owner' ? (
-                        <select className="select" value={member.role} onChange={(event) => void changeRole(member, event.target.value)} style={{ minWidth: 120, minHeight: 30 }}>
-                          {(['maintainer', 'member', 'viewer'] as const).map((value) => (
-                            <option key={value} value={value}>
-                              {ROLE_LABELS[value]}
-                            </option>
-                          ))}
-                        </select>
+                        <div style={{ minWidth: 132 }}>
+                          <Select
+                            ariaLabel={`修改 ${member.name} 的角色`}
+                            value={member.role}
+                            onChange={(value) => void changeRole(member, value)}
+                            options={(['maintainer', 'member', 'viewer'] as const).map((value) => ({
+                              value,
+                              label: ROLE_LABELS[value],
+                            }))}
+                          />
+                        </div>
                       ) : (
                         <RoleBadge role={member.role} />
                       )}
@@ -207,11 +211,16 @@ export function MembersTab({ project, role }: ProjectTabProps) {
             </div>
           ) : null}
           <Field label="角色">
-            <select className="select" value={newRole} onChange={(event) => setNewRole(event.target.value)}>
-              <option value="maintainer">Maintainer · 审批、取消、重试、评审</option>
-              <option value="member">Member · 提需求、追问、查看</option>
-              <option value="viewer">Viewer · 只读</option>
-            </select>
+            <Select
+              ariaLabel="新成员角色"
+              value={newRole}
+              onChange={setNewRole}
+              options={[
+                { value: 'maintainer', label: 'Maintainer · 审批、取消、重试、评审' },
+                { value: 'member', label: 'Member · 提需求、追问、查看' },
+                { value: 'viewer', label: 'Viewer · 只读' },
+              ]}
+            />
           </Field>
           <ErrorNotice message={error} />
         </div>

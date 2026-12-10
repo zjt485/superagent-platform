@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { BotModelConfig, McpServerRow } from '../../db/schema.js'
+import { assertSafeHttpUrl } from '../../security/net.js'
 import { McpClient, mcpQualifiedToolName } from '../mcp/client.js'
+import { killProcessTree } from '../sandbox/process-tree.js'
 import type { TurnRuntime, TurnRuntimeInput, TurnRuntimeResult } from './types.js'
 import { buildApprovalPreview, evaluateToolPolicy } from './gate.js'
 
@@ -268,7 +271,11 @@ function buildToolCatalog(input: TurnRuntimeInput): {
     for (const descriptor of server.cachedTools ?? []) {
       const safeServer = server.name.replace(/[^a-zA-Z0-9_-]/g, '_')
       const safeTool = descriptor.name.replace(/[^a-zA-Z0-9_-]/g, '_')
-      const llmName = `mcp__${safeServer}__${safeTool}`.slice(0, 64)
+      const rawLlmName = `mcp__${safeServer}__${safeTool}`
+      const llmName =
+        rawLlmName.length <= 64
+          ? rawLlmName
+          : `${rawLlmName.slice(0, 55)}_${createHash('sha256').update(rawLlmName).digest('hex').slice(0, 8)}`
       const canonicalName = mcpQualifiedToolName(server.name, descriptor.name)
       const entry: ResolvedMcpTool = { server, toolName: descriptor.name, canonicalName }
       mcpIndex.set(llmName, entry)
@@ -287,10 +294,14 @@ function buildToolCatalog(input: TurnRuntimeInput): {
 }
 
 const MAX_FILE_BYTES = 200_000
+const MAX_READ_STAT_BYTES = 5 * 1024 * 1024
 const MAX_TOOL_OUTPUT = 20_000
 const MAX_LIST_ENTRIES = 200
 const MAX_SEARCH_FILE_BYTES = 512 * 1024
+const MAX_GREP_PATTERN_LENGTH = 256
+const GREP_DEADLINE_MS = 5000
 const COMPACT_CONTEXT_CHARS = 120_000
+const LLM_KEY_REF_RE = /^LLM_KEY_[A-Z0-9_]+$/
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.superagent', 'dist', '.agent-home', '.agent-tmp'])
 
 function normalizeRel(workspace: string, target: string): string {
@@ -362,11 +373,21 @@ interface EffectiveModelSettings {
 }
 
 function resolveModelSettings(defaults: OpenAiRuntimeOptions, override?: BotModelConfig): EffectiveModelSettings {
-  const apiKeyFromRef =
-    override?.apiKeyRef && process.env[override.apiKeyRef] ? String(process.env[override.apiKeyRef]).trim() : ''
+  let apiKeyFromRef = ''
+  if (override?.apiKeyRef) {
+    if (!LLM_KEY_REF_RE.test(override.apiKeyRef)) {
+      throw new Error(`invalid modelConfig.apiKeyRef "${override.apiKeyRef}": must match LLM_KEY_[A-Z0-9_]+`)
+    }
+    if (process.env[override.apiKeyRef]) {
+      apiKeyFromRef = String(process.env[override.apiKeyRef]).trim()
+    }
+  }
+  const effectiveBaseUrl = override?.baseUrl?.trim() || defaults.baseUrl
+  const baseUrlChanged = Boolean(override?.baseUrl?.trim() && override.baseUrl.trim() !== defaults.baseUrl.trim())
+  const apiKey = apiKeyFromRef || (baseUrlChanged ? '' : defaults.apiKey)
   return {
-    baseUrl: override?.baseUrl?.trim() || defaults.baseUrl,
-    apiKey: apiKeyFromRef || defaults.apiKey,
+    baseUrl: effectiveBaseUrl,
+    apiKey,
     model: override?.model?.trim() || defaults.model,
     temperature: override?.temperature ?? defaults.temperature,
     maxOutputTokens: override?.maxOutputTokens ?? defaults.maxOutputTokens,
@@ -375,7 +396,13 @@ function resolveModelSettings(defaults: OpenAiRuntimeOptions, override?: BotMode
 }
 
 export function compactMessages(messages: ChatMessage[], maxTotalChars = COMPACT_CONTEXT_CHARS): ChatMessage[] {
-  const totalChars = messages.reduce((sum, msg) => sum + (msg.content?.length ?? 0), 0)
+  const messageSize = (msg: ChatMessage): number => {
+    const contentLen = msg.content?.length ?? 0
+    const toolCallsLen =
+      msg.tool_calls?.reduce((s, tc) => s + tc.function.name.length + tc.function.arguments.length, 0) ?? 0
+    return contentLen + toolCallsLen
+  }
+  const totalChars = messages.reduce((sum, msg) => sum + messageSize(msg), 0)
   if (totalChars <= maxTotalChars || messages.length <= 10) return messages
 
   const keepTailStart = Math.max(2, messages.length - 8)
@@ -387,6 +414,26 @@ export function compactMessages(messages: ChatMessage[], maxTotalChars = COMPACT
       return {
         ...msg,
         content: `[compacted tool output: ${msg.content.length} chars]\n${head}\n...\n${tail}`,
+      }
+    }
+    if (msg.role === 'assistant' && msg.tool_calls?.some((tc) => tc.function.arguments.length > 1200)) {
+      return {
+        ...msg,
+        tool_calls: msg.tool_calls.map((tc) =>
+          tc.function.arguments.length > 1200
+            ? {
+                ...tc,
+                function: {
+                  ...tc.function,
+                  arguments: JSON.stringify({
+                    compacted: true,
+                    chars: tc.function.arguments.length,
+                    preview: tc.function.arguments.slice(0, 200),
+                  }),
+                },
+              }
+            : tc,
+        ),
       }
     }
     return msg
@@ -423,14 +470,78 @@ function unwrapOutput(value: JsonObject): unknown {
   return value.output && typeof value.output === 'object' && !Array.isArray(value.output) ? value.output : value
 }
 
-function safeRelative(root: string, value: unknown): string {
+function isInsideRoot(root: string, target: string): boolean {
+  return target === root || target.startsWith(`${root}${path.sep}`)
+}
+
+async function safeRealPath(
+  root: string,
+  value: unknown,
+  options: { allowMissingLeaf?: boolean } = {},
+): Promise<string> {
   const relative = typeof value === 'string' && value.trim() ? value.trim() : '.'
-  const resolved = path.resolve(root, relative)
-  const normalizedRoot = path.resolve(root)
-  if (resolved !== normalizedRoot && !resolved.startsWith(`${normalizedRoot}${path.sep}`)) {
+  const normalizedRoot = await realpath(path.resolve(root)).catch(() => path.resolve(root))
+  const candidate = path.resolve(normalizedRoot, relative)
+  if (!isInsideRoot(normalizedRoot, candidate)) {
     throw new Error('path escapes the workspace')
   }
-  return resolved
+
+  try {
+    const resolved = await realpath(candidate)
+    if (!isInsideRoot(normalizedRoot, resolved)) {
+      throw new Error('path escapes the workspace')
+    }
+    return resolved
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT' || !options.allowMissingLeaf) {
+      if (error instanceof Error && error.message === 'path escapes the workspace') throw error
+      // Check if candidate itself is a dangling symlink
+      const lst = await lstat(candidate).catch(() => null)
+      if (lst?.isSymbolicLink()) {
+        throw new Error('path escapes the workspace')
+      }
+      if (!options.allowMissingLeaf) {
+        // Still validate nearest existing ancestor in case an intermediate symlink escaped
+        let probe = path.dirname(candidate)
+        while (probe.length >= normalizedRoot.length) {
+          try {
+            const realProbe = await realpath(probe)
+            if (!isInsideRoot(normalizedRoot, realProbe)) throw new Error('path escapes the workspace')
+            break
+          } catch (probeErr) {
+            if ((probeErr as NodeJS.ErrnoException)?.code !== 'ENOENT') throw probeErr
+            const parent = path.dirname(probe)
+            if (parent === probe) break
+            probe = parent
+          }
+        }
+        throw error
+      }
+    }
+  }
+
+  // allowMissingLeaf: ensure the target is not a dangling symlink and nearest existing ancestor stays within root.
+  const leafStat = await lstat(candidate).catch(() => null)
+  if (leafStat?.isSymbolicLink()) {
+    throw new Error('path escapes the workspace')
+  }
+  let ancestor = path.dirname(candidate)
+  while (isInsideRoot(normalizedRoot, ancestor)) {
+    try {
+      const realAncestor = await realpath(ancestor)
+      if (!isInsideRoot(normalizedRoot, realAncestor)) {
+        throw new Error('path escapes the workspace')
+      }
+      const tail = path.relative(ancestor, candidate)
+      return path.resolve(realAncestor, tail)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+      const parent = path.dirname(ancestor)
+      if (parent === ancestor) break
+      ancestor = parent
+    }
+  }
+  throw new Error('path escapes the workspace')
 }
 
 function safeEnv(workspace: string): NodeJS.ProcessEnv {
@@ -492,10 +603,12 @@ function commandResult(code: number | null, stdout: string, stderr: string): str
 export class OpenAiTurnRuntime implements TurnRuntime {
   readonly name = 'openai'
   private readonly fetchImpl: typeof fetch
+  private readonly customFetch: boolean
   private readonly toolTimeoutMs: number
 
   constructor(private readonly options: OpenAiRuntimeOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.customFetch = Boolean(options.fetchImpl)
     this.toolTimeoutMs = options.toolTimeoutMs ?? 120_000
   }
 
@@ -532,6 +645,9 @@ export class OpenAiTurnRuntime implements TurnRuntime {
     account: (usage: ChatCompletion['usage']) => void,
   ): Promise<unknown> {
     const settings = resolveModelSettings(this.options, input.modelConfig)
+    if (!this.customFetch && input.modelConfig?.baseUrl) {
+      await assertSafeHttpUrl(settings.baseUrl)
+    }
     const completion = await this.chat(
       [
         { role: 'system', content: input.prompt },
@@ -571,10 +687,106 @@ export class OpenAiTurnRuntime implements TurnRuntime {
     ]
 
     const { tools, mcpIndex } = buildToolCatalog(input)
+    let pendingHandoff: { toBotSlug: string; summary: string; context: string; expectedOutput?: string } | null = null
+
+    const processToolCalls = async (toolCalls: ChatToolCall[]): Promise<unknown | null> => {
+      for (let i = 0; i < toolCalls.length; i += 1) {
+        const call = toolCalls[i]!
+        let parsedArgs: JsonObject = {}
+        try {
+          const raw = JSON.parse(call.function.arguments || '{}') as unknown
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsedArgs = raw as JsonObject
+        } catch {
+          // let executeTool report invalid arguments
+        }
+
+        const mcpTarget = mcpIndex.get(call.function.name)
+        const gate = evaluateToolPolicy(
+          input.toolPolicy,
+          call.function.name,
+          parsedArgs,
+          mcpTarget
+            ? { mcpDefaultPolicy: mcpTarget.server.defaultToolPolicy, canonicalName: mcpTarget.canonicalName }
+            : {},
+        )
+        const displayToolName = mcpTarget?.canonicalName ?? call.function.name
+        if (gate.decision === 'deny') {
+          await input.onEvent({ type: 'tool_denied', message: `${displayToolName}: ${gate.reason}` })
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ error: `blocked by tool policy: ${gate.reason}` }),
+          })
+          continue
+        }
+        if (gate.decision === 'confirm') {
+          const preview = buildApprovalPreview(displayToolName, parsedArgs, gate.riskLevel)
+          await input.onEvent({
+            type: 'approval_requested',
+            message: preview.title,
+            payload: { toolName: displayToolName, riskLevel: gate.riskLevel },
+          })
+          const remainingToolCalls = toolCalls.slice(i + 1)
+          return {
+            status: 'waiting',
+            summary: `操作「${preview.title}」需要人工审批后继续执行。`,
+            approvalRequest: {
+              toolName: displayToolName,
+              toolCallId: call.id,
+              riskLevel: preview.riskLevel,
+              title: preview.title,
+              preview: preview.preview,
+              toolArgs: parsedArgs,
+              checkpoint: {
+                messages,
+                pendingToolCall: {
+                  id: call.id,
+                  name: call.function.name,
+                  arguments: call.function.arguments,
+                  args: parsedArgs,
+                },
+                ...(remainingToolCalls.length > 0 ? { remainingToolCalls } : {}),
+                ...(pendingHandoff ? { pendingHandoff } : {}),
+              },
+            },
+          }
+        }
+
+        if (call.function.name === 'handoff') {
+          try {
+            const toBotSlug = typeof parsedArgs.to_bot_slug === 'string' ? parsedArgs.to_bot_slug.replace(/^@/, '').trim() : ''
+            const summary = typeof parsedArgs.summary === 'string' ? parsedArgs.summary.trim() : ''
+            const context = typeof parsedArgs.context === 'string' ? parsedArgs.context.trim() : summary
+            const expectedOutput = typeof parsedArgs.expected_output === 'string' ? parsedArgs.expected_output.trim() : undefined
+            if (!toBotSlug || !summary) throw new Error('to_bot_slug and summary are required')
+            pendingHandoff = { toBotSlug, summary, context, ...(expectedOutput ? { expectedOutput } : {}) }
+            await input.onEvent({ type: 'handoff', message: `handoff -> @${toBotSlug}`, payload: pendingHandoff })
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify({ queued: true, to_bot_slug: toBotSlug }),
+            })
+          } catch (error) {
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }),
+            })
+          }
+          continue
+        }
+        const result = await this.executeTool(call.function.name, call.function.arguments, input, mcpIndex)
+        messages.push({ role: 'tool', tool_call_id: call.id, content: result })
+      }
+      return null
+    }
 
     if (input.resumeFrom) {
       const { checkpoint, decision, comment } = input.resumeFrom
       messages = [...(checkpoint.messages as ChatMessage[])]
+      if (checkpoint.pendingHandoff) {
+        pendingHandoff = checkpoint.pendingHandoff
+      }
       const pending = checkpoint.pendingToolCall
       await input.onEvent({
         type: 'approval_resolved',
@@ -595,14 +807,35 @@ export class OpenAiTurnRuntime implements TurnRuntime {
           }),
         })
       }
+      if (checkpoint.remainingToolCalls && checkpoint.remainingToolCalls.length > 0) {
+        const waitingResult = await processToolCalls(checkpoint.remainingToolCalls)
+        if (waitingResult !== null) return waitingResult
+      }
+      if (decision === 'approved' && comment?.trim()) {
+        messages.push({
+          role: 'user',
+          content: `[审批通过备注] ${comment.trim()}`,
+        })
+      }
     }
 
     const settings = resolveModelSettings(this.options, input.modelConfig)
-    let pendingHandoff: { toBotSlug: string; summary: string; context: string; expectedOutput?: string } | null = null
+    if (!this.customFetch && input.modelConfig?.baseUrl) {
+      await assertSafeHttpUrl(settings.baseUrl)
+    }
+    let emptyRecoveryCount = 0
     for (let step = 0; step < settings.maxSteps; step += 1) {
+      if (settings.maxSteps >= 5 && step === settings.maxSteps - 3) {
+        messages.push({
+          role: 'user',
+          content:
+            '[系统提示] 工具调用步数仅剩 3 步。请立即停止继续发散调研，尽快写入目标产出文件、完成必要验证/交接，并输出最终 JSON 报告。',
+        })
+      }
       const completion = await this.chat(compactMessages(messages), tools, signal, settings)
       account(completion.usage)
-      const message = completion.choices?.[0]?.message
+      const choice = completion.choices?.[0]
+      const message = choice?.message
       if (!message) throw new Error('model returned an empty Executor response')
       const toolCalls = message.tool_calls ?? []
       if (toolCalls.length > 0) {
@@ -610,94 +843,30 @@ export class OpenAiTurnRuntime implements TurnRuntime {
           await input.onEvent({ type: 'thought', message: message.content.trim().slice(0, 1000) })
         }
         messages.push({ role: 'assistant', content: message.content ?? null, tool_calls: toolCalls })
-        for (const call of toolCalls) {
-          let parsedArgs: JsonObject = {}
-          try {
-            const raw = JSON.parse(call.function.arguments || '{}') as unknown
-            if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsedArgs = raw as JsonObject
-          } catch {
-            // let executeTool report invalid arguments
-          }
-
-          const mcpTarget = mcpIndex.get(call.function.name)
-          const gate = evaluateToolPolicy(
-            input.toolPolicy,
-            call.function.name,
-            parsedArgs,
-            mcpTarget
-              ? { mcpDefaultPolicy: mcpTarget.server.defaultToolPolicy, canonicalName: mcpTarget.canonicalName }
-              : {},
-          )
-          const displayToolName = mcpTarget?.canonicalName ?? call.function.name
-          if (gate.decision === 'deny') {
-            await input.onEvent({ type: 'tool_denied', message: `${displayToolName}: ${gate.reason}` })
-            messages.push({
-              role: 'tool',
-              tool_call_id: call.id,
-              content: JSON.stringify({ error: `blocked by tool policy: ${gate.reason}` }),
-            })
-            continue
-          }
-          if (gate.decision === 'confirm') {
-            const preview = buildApprovalPreview(displayToolName, parsedArgs, gate.riskLevel)
-            await input.onEvent({
-              type: 'approval_requested',
-              message: preview.title,
-              payload: { toolName: displayToolName, riskLevel: gate.riskLevel },
-            })
-            return {
-              status: 'waiting',
-              summary: `操作「${preview.title}」需要人工审批后继续执行。`,
-              approvalRequest: {
-                toolName: displayToolName,
-                toolCallId: call.id,
-                riskLevel: preview.riskLevel,
-                title: preview.title,
-                preview: preview.preview,
-                toolArgs: parsedArgs,
-                checkpoint: {
-                  messages,
-                  pendingToolCall: {
-                    id: call.id,
-                    name: call.function.name,
-                    arguments: call.function.arguments,
-                    args: parsedArgs,
-                  },
-                },
-              },
-            }
-          }
-
-          if (call.function.name === 'handoff') {
-            try {
-              const toBotSlug = typeof parsedArgs.to_bot_slug === 'string' ? parsedArgs.to_bot_slug.replace(/^@/, '').trim() : ''
-              const summary = typeof parsedArgs.summary === 'string' ? parsedArgs.summary.trim() : ''
-              const context = typeof parsedArgs.context === 'string' ? parsedArgs.context.trim() : summary
-              const expectedOutput = typeof parsedArgs.expected_output === 'string' ? parsedArgs.expected_output.trim() : undefined
-              if (!toBotSlug || !summary) throw new Error('to_bot_slug and summary are required')
-              pendingHandoff = { toBotSlug, summary, context, ...(expectedOutput ? { expectedOutput } : {}) }
-              await input.onEvent({ type: 'handoff', message: `handoff -> @${toBotSlug}`, payload: pendingHandoff })
-              messages.push({
-                role: 'tool',
-                tool_call_id: call.id,
-                content: JSON.stringify({ queued: true, to_bot_slug: toBotSlug }),
-              })
-            } catch (error) {
-              messages.push({
-                role: 'tool',
-                tool_call_id: call.id,
-                content: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }),
-              })
-            }
-            continue
-          }
-          const result = await this.executeTool(call.function.name, call.function.arguments, input, mcpIndex)
-          messages.push({ role: 'tool', tool_call_id: call.id, content: result })
-        }
+        const waitingResult = await processToolCalls(toolCalls)
+        if (waitingResult !== null) return waitingResult
         continue
       }
       const content = message.content
       if (typeof content !== 'string' || !content.trim()) {
+        const hitLength = choice?.finish_reason === 'length'
+        if (emptyRecoveryCount < 2 && step < settings.maxSteps - 1) {
+          emptyRecoveryCount += 1
+          if (hitLength) {
+            settings.maxOutputTokens = Math.min(32_768, Math.max(settings.maxOutputTokens * 2, 16_384))
+          }
+          await input.onEvent({
+            type: 'thought',
+            message: hitLength ? '模型思考达到输出上限，自动扩大 max_tokens 并引导继续' : '模型返回空内容，自动引导继续执行',
+          })
+          messages.push({
+            role: 'user',
+            content: hitLength
+              ? '[系统提示] 上一轮思考消耗完输出长度上限导致未输出工具调用或报告。请简短思考并立即分批调用 write_file/edit_file 写入单个文件，或直接输出 JSON 报告。'
+              : '[系统提示] 上一轮返回内容为空，请立即调用工具继续执行，或输出符合协议的 JSON 报告。',
+          })
+          continue
+        }
         throw new Error('model returned neither tool calls nor a final report')
       }
       const parsed = extractJson(content)
@@ -708,6 +877,37 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         return { ...(output as JsonObject), handoff: pendingHandoff }
       }
       return output
+    }
+    if (settings.maxSteps >= 5) {
+      try {
+        const wrapUp = await this.chat(
+          compactMessages([
+            ...messages,
+            {
+              role: 'user',
+              content:
+                '[系统提示] 已达到工具调用步数上限，请不再调用工具，立即基于已完成的工作输出符合协议的最终 JSON 报告（status 为 ready 或 progress，并说明已完成与剩余事项）。',
+            },
+          ]),
+          undefined,
+          signal,
+          settings,
+        )
+        account(wrapUp.usage)
+        const wrapContent = wrapUp.choices?.[0]?.message?.content
+        if (typeof wrapContent === 'string' && wrapContent.trim()) {
+          const parsed = extractJson(wrapContent)
+          const output = unwrapOutput(parsed)
+          if (output && typeof output === 'object' && !Array.isArray(output) && typeof (output as JsonObject).status === 'string') {
+            if (pendingHandoff && !(output as JsonObject).handoff) {
+              return { ...(output as JsonObject), handoff: pendingHandoff }
+            }
+            return output
+          }
+        }
+      } catch {
+        // Fall through to the standard step-limit error below.
+      }
     }
     throw new Error(`executor exceeded the tool step limit (${settings.maxSteps})`)
   }
@@ -732,7 +932,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         const response = await this.fetchImpl(this.endpoint(settings.baseUrl), {
           method: 'POST',
           headers: {
-            authorization: `Bearer ${settings.apiKey}`,
+            ...(settings.apiKey ? { authorization: `Bearer ${settings.apiKey}` } : {}),
             'content-type': 'application/json',
           },
           body: JSON.stringify(body),
@@ -779,14 +979,18 @@ export class OpenAiTurnRuntime implements TurnRuntime {
     } catch (error) {
       return JSON.stringify({ error: `invalid tool arguments: ${error instanceof Error ? error.message : String(error)}` })
     }
-    const workspace = path.resolve(input.workspace as string)
+    const workspace = await realpath(path.resolve(input.workspace as string)).catch(() => path.resolve(input.workspace as string))
     const mcpTarget = mcpIndex.get(name)
     const eventName = mcpTarget?.canonicalName ?? name
     await input.onEvent({ type: 'tool_call', message: eventName, payload: summaryFor(eventName, args) })
     try {
       let output: string
       if (name === 'read_file') {
-        const target = safeRelative(workspace, args.path)
+        const target = await safeRealPath(workspace, args.path)
+        const fileStat = await stat(target)
+        if (fileStat.size > MAX_READ_STAT_BYTES) {
+          throw new Error(`file exceeds ${MAX_READ_STAT_BYTES} bytes limit`)
+        }
         const content = await readFile(target, 'utf8')
         const rel = normalizeRel(workspace, target)
         const lines = content.split(/\r?\n/)
@@ -812,9 +1016,10 @@ export class OpenAiTurnRuntime implements TurnRuntime {
           })
         }
       } else if (name === 'edit_file') {
-        const target = safeRelative(workspace, args.path)
+        const target = await safeRealPath(workspace, args.path)
         const relative = normalizeRel(workspace, target)
-        if (relative.split('/')[0] === '.git' || relative.split('/')[0] === '.superagent') {
+        const topDir = relative.split('/')[0]
+        if (topDir === '.git' || topDir === '.superagent') {
           throw new Error('editing .git or .superagent is not allowed')
         }
         const targetText = typeof args.target === 'string' ? args.target : ''
@@ -829,14 +1034,17 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         if (occurrences > 1 && !replaceAll) {
           throw new Error(`target matched ${occurrences} locations in ${relative}; provide more context or set replace_all: true`)
         }
-        const nextContent = replaceAll ? current.split(targetText).join(replacement) : current.replace(targetText, replacement)
+        const nextContent = replaceAll
+          ? current.split(targetText).join(replacement)
+          : current.replace(targetText, () => replacement)
         if (Buffer.byteLength(nextContent) > MAX_FILE_BYTES) throw new Error(`file is larger than ${MAX_FILE_BYTES} bytes`)
         await writeFile(target, nextContent, 'utf8')
         output = JSON.stringify({ path: relative, replacements: replaceAll ? occurrences : 1, bytes: Buffer.byteLength(nextContent) })
       } else if (name === 'write_file') {
-        const target = safeRelative(workspace, args.path)
+        const target = await safeRealPath(workspace, args.path, { allowMissingLeaf: true })
         const relative = normalizeRel(workspace, target)
-        if (relative.split('/')[0] === '.git' || relative.split('/')[0] === '.superagent') {
+        const topDir = relative.split('/')[0]
+        if (topDir === '.git' || topDir === '.superagent') {
           throw new Error('writing .git or .superagent is not allowed')
         }
         const content = typeof args.content === 'string' ? args.content : ''
@@ -847,15 +1055,19 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       } else if (name === 'grep_files') {
         const pattern = typeof args.pattern === 'string' ? args.pattern : ''
         if (!pattern) throw new Error('pattern is required')
+        if (pattern.length > MAX_GREP_PATTERN_LENGTH) {
+          throw new Error(`grep pattern exceeds ${MAX_GREP_PATTERN_LENGTH} characters`)
+        }
         const isRegex = args.is_regex === true
         const regex = isRegex ? new RegExp(pattern, 'g') : null
         const maxMatches = Math.min(Math.max(Number(args.max_matches ?? 40) || 40, 1), 80)
-        const rootTarget = safeRelative(workspace, args.path ?? '.')
+        const rootTarget = await safeRealPath(workspace, args.path ?? '.')
         const files = await walkWorkspaceFiles(workspace, rootTarget)
         const matches: Array<{ path: string; line: number; text: string }> = []
         let truncated = false
+        const deadline = Date.now() + GREP_DEADLINE_MS
         for (const file of files) {
-          if (matches.length >= maxMatches) {
+          if (matches.length >= maxMatches || Date.now() > deadline) {
             truncated = true
             break
           }
@@ -866,6 +1078,10 @@ export class OpenAiTurnRuntime implements TurnRuntime {
           const lines = buf.toString('utf8').split(/\r?\n/)
           const rel = normalizeRel(workspace, file)
           for (let i = 0; i < lines.length; i += 1) {
+            if (Date.now() > deadline) {
+              truncated = true
+              break
+            }
             const lineText = lines[i]!
             let hit = false
             if (regex) {
@@ -887,7 +1103,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       } else if (name === 'glob_files') {
         const pattern = typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : '**/*'
         const limit = Math.min(Math.max(Number(args.limit ?? 100) || 100, 1), 200)
-        const rootTarget = safeRelative(workspace, args.path ?? '.')
+        const rootTarget = await safeRealPath(workspace, args.path ?? '.')
         const matcher = globToRegex(pattern)
         const files = await walkWorkspaceFiles(workspace, rootTarget, 4000)
         const matched: string[] = []
@@ -905,7 +1121,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         }
         output = JSON.stringify({ path: normalizeRel(workspace, rootTarget), pattern, files: matched, truncated })
       } else if (name === 'list_files') {
-        const target = safeRelative(workspace, args.path ?? '.')
+        const target = await safeRealPath(workspace, args.path ?? '.')
         const entries = await readdir(target, { withFileTypes: true })
         const visible = entries
           .filter((entry) => !IGNORED_DIRS.has(entry.name))
@@ -938,7 +1154,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
           })
           output = commandResult(res.exitCode, res.stdout, res.stderr)
         } else {
-          output = await this.runCommand(workspace, command, timeout)
+          output = await this.runCommand(workspace, command, timeout, input.signal)
         }
       } else if (name === 'browser_open') {
         if (!input.browser) throw new Error('browser tools are disabled for this bot')
@@ -993,7 +1209,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
     }
   }
 
-  private async runCommand(workspace: string, command: string, timeoutMs: number): Promise<string> {
+  private async runCommand(workspace: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
     await mkdir(path.join(workspace, '.agent-home', 'AppData', 'Roaming'), { recursive: true })
     await mkdir(path.join(workspace, '.agent-home', 'AppData', 'Local'), { recursive: true })
     await mkdir(path.join(workspace, '.agent-tmp'), { recursive: true })
@@ -1001,6 +1217,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       const child = spawn(command, {
         cwd: workspace,
         shell: true,
+        detached: process.platform !== 'win32',
         env: safeEnv(workspace),
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1012,7 +1229,20 @@ export class OpenAiTurnRuntime implements TurnRuntime {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
         resolve(commandResult(code, stdout, stderr))
+      }
+      const onAbort = () => {
+        stderr += '\ncommand aborted'
+        killProcessTree(child)
+        finish(null)
+      }
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
       }
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8')
@@ -1029,7 +1259,7 @@ export class OpenAiTurnRuntime implements TurnRuntime {
       child.on('close', (code) => finish(code))
       const timer = setTimeout(() => {
         stderr += `\ncommand timed out after ${timeoutMs}ms`
-        child.kill('SIGKILL')
+        killProcessTree(child)
         finish(null)
       }, timeoutMs)
     })

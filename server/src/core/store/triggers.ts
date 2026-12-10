@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
 import { triggers, type TriggerRow } from '../../db/schema.js'
@@ -88,7 +88,7 @@ export async function listPendingTriggers(
     .where(
       and(
         eq(triggers.projectId, scope.projectId),
-        scope.channelId === null ? undefined : eq(triggers.channelId, scope.channelId),
+        scope.channelId === null ? isNull(triggers.channelId) : eq(triggers.channelId, scope.channelId),
         eq(triggers.threadKey, scope.threadKey),
         eq(triggers.disposition, 'pending'),
       ),
@@ -108,7 +108,7 @@ export async function listRecentTriggers(
     .where(
       and(
         eq(triggers.projectId, scope.projectId),
-        scope.channelId === null ? undefined : eq(triggers.channelId, scope.channelId),
+        scope.channelId === null ? isNull(triggers.channelId) : eq(triggers.channelId, scope.channelId),
         eq(triggers.threadKey, scope.threadKey),
       ),
     )

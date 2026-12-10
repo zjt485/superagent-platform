@@ -103,15 +103,20 @@ export async function createSession(
   return { token, expiresAt, user: toAuthUser(row) }
 }
 
+const SESSION_TOUCH_INTERVAL_MS = 5 * 60_000
+
 export async function userBySession(deps: Deps, token: string | undefined): Promise<AuthUser | null> {
   if (!token) return null
+  const now = deps.now()
   const [row] = await deps.db
-    .select({ user: users, sessionId: authSessions.id })
+    .select({ user: users, sessionId: authSessions.id, lastSeenAt: authSessions.lastSeenAt })
     .from(authSessions)
     .innerJoin(users, eq(users.id, authSessions.userId))
-    .where(and(eq(authSessions.tokenHash, sha256(token)), gt(authSessions.expiresAt, deps.now())))
+    .where(and(eq(authSessions.tokenHash, sha256(token)), gt(authSessions.expiresAt, now)))
   if (!row) return null
-  await deps.db.update(authSessions).set({ lastSeenAt: deps.now() }).where(eq(authSessions.id, row.sessionId))
+  if (now.getTime() - row.lastSeenAt.getTime() >= SESSION_TOUCH_INTERVAL_MS) {
+    await deps.db.update(authSessions).set({ lastSeenAt: now }).where(eq(authSessions.id, row.sessionId))
+  }
   return toAuthUser(row.user)
 }
 

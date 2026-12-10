@@ -233,4 +233,119 @@ describe('OpenAI-compatible runtime', () => {
     expect(evaluateToolPolicy({ allowedTools: ['read_file'] }, 'grep_files', {}).decision).toBe('allow')
     expect(evaluateToolPolicy({ allowedTools: ['read_file'] }, 'glob_files', {}).decision).toBe('allow')
   })
+
+  it('injects a 3-step warning and makes a final no-tools wrap-up call when maxSteps >= 5 is reached', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'openai-runtime-'))
+    dirs.push(dir)
+    const toolStep = (id: string) =>
+      completion(null, [{ id, type: 'function', function: { name: 'list_files', arguments: JSON.stringify({ path: '.' }) } }])
+    const { runtime: agent, calls } = runtime([
+      toolStep('c1'),
+      toolStep('c2'),
+      toolStep('c3'),
+      toolStep('c4'),
+      toolStep('c5'),
+      completion(JSON.stringify({ status: 'progress', summary: 'wrapped up after step budget' })),
+    ])
+
+    const input = executorInput(dir, [])
+    input.modelConfig = { maxSteps: 5 }
+    const result = await agent.run(input)
+
+    expect(result.output).toEqual({ status: 'progress', summary: 'wrapped up after step budget' })
+    expect(calls).toHaveLength(6)
+    const step3Messages = calls[2]?.body.messages as Array<{ role: string; content: string }>
+    expect(step3Messages.some((m) => m.role === 'user' && m.content.includes('仅剩 3 步'))).toBe(true)
+    const wrapUpCall = calls[5]?.body
+    expect(wrapUpCall).toBeDefined()
+    expect(wrapUpCall?.tools).toBeUndefined()
+    expect(
+      (wrapUpCall?.messages as Array<{ role: string; content: string }>).some(
+        (m) => m.role === 'user' && m.content.includes('已达到工具调用步数上限'),
+      ),
+    ).toBe(true)
+  })
+
+  it('preserves pendingHandoff and forwards approval comment across checkpoint resume', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'openai-runtime-'))
+    dirs.push(dir)
+    const { runtime: agent1 } = runtime([
+      completion(null, [
+        {
+          id: 'h1',
+          type: 'function',
+          function: {
+            name: 'handoff',
+            arguments: JSON.stringify({ to_bot_slug: 'pm', summary: 'research ready', context: 'see docs/RESEARCH.md' }),
+          },
+        },
+        {
+          id: 'r1',
+          type: 'function',
+          function: { name: 'run_command', arguments: JSON.stringify({ command: 'echo ok' }) },
+        },
+      ]),
+    ])
+
+    const input1 = executorInput(dir, [])
+    input1.toolPolicy = { allowedTools: ['handoff', 'run_command'], rules: { run_command: 'confirm' } }
+    const waiting = await agent1.run(input1)
+    const approvalReq = (waiting.output as { approvalRequest?: { checkpoint: unknown } }).approvalRequest
+    expect(approvalReq).toBeDefined()
+    const checkpoint = approvalReq!.checkpoint as {
+      pendingHandoff?: { toBotSlug: string; summary: string; context: string }
+    }
+    expect(checkpoint.pendingHandoff).toEqual({
+      toBotSlug: 'pm',
+      summary: 'research ready',
+      context: 'see docs/RESEARCH.md',
+    })
+
+    const { runtime: agent2, calls: resumeCalls } = runtime([
+      completion(JSON.stringify({ status: 'ready', summary: 'resumed with handoff' })),
+    ])
+    const input2 = executorInput(dir, [])
+    input2.toolPolicy = input1.toolPolicy
+    input2.resumeFrom = {
+      checkpoint: approvalReq!.checkpoint as NonNullable<typeof input2.resumeFrom>['checkpoint'],
+      decision: 'approved',
+      comment: '请直接结束',
+    }
+    const resumed = await agent2.run(input2)
+    expect((resumed.output as { handoff?: unknown }).handoff).toEqual({
+      toBotSlug: 'pm',
+      summary: 'research ready',
+      context: 'see docs/RESEARCH.md',
+    })
+    const resumedMsgs = resumeCalls[0]?.body.messages as Array<{ role: string; content: string }>
+    expect(resumedMsgs.some((m) => m.role === 'user' && m.content.includes('请直接结束'))).toBe(true)
+  })
+
+  it('recovers when reasoning exhausts max_tokens (finish_reason=length) with empty content', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'openai-runtime-'))
+    dirs.push(dir)
+    const { runtime: agent, calls } = runtime([
+      new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '' } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+      completion(JSON.stringify({ status: 'ready', summary: 'recovered after length cutoff' })),
+    ])
+
+    const input = executorInput(dir, [])
+    input.modelConfig = { maxOutputTokens: 4096, maxSteps: 5 }
+    const result = await agent.run(input)
+
+    expect(result.output).toEqual({ status: 'ready', summary: 'recovered after length cutoff' })
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.body.max_tokens).toBe(4096)
+    expect(calls[1]?.body.max_tokens).toBe(16384)
+    expect(
+      (calls[1]?.body.messages as Array<{ role: string; content: string }>).some(
+        (m) => m.role === 'user' && m.content.includes('输出长度上限'),
+      ),
+    ).toBe(true)
+  })
 })

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, ApiError, subscribeProjectEvents, type ActionApproval } from '../../api'
-import { Badge, Button, Card, EmptyState, ErrorNotice, Spinner, useAsync, useToast } from '../../components'
+import { Badge, Button, Card, EmptyState, ErrorNotice, ErrorState, Spinner, useAsync, useToast } from '../../components'
 import { initials, relativeTime } from '../../format'
 import { canMaintain, type ProjectTabProps } from './types'
 
@@ -23,7 +23,7 @@ export function InboxTab({ project, role }: ProjectTabProps) {
       }
     })
     return unsub
-  }, [project.id])
+  }, [project.id, state.reload])
 
   const decide = async (
     approval: ActionApproval,
@@ -75,8 +75,10 @@ export function InboxTab({ project, role }: ProjectTabProps) {
         </p>
         <ErrorNotice message={error} />
 
-        {state.loading ? (
+        {state.loading && !state.data ? (
           <Spinner label="加载审批单…" />
+        ) : state.error && !state.data ? (
+          <ErrorState message={state.error} onRetry={state.reload} />
         ) : items.length === 0 ? (
           <EmptyState
             title={filter === 'pending' ? '当前没有待审批动作' : '还没有工具级审批记录'}
@@ -116,7 +118,7 @@ export function InboxTab({ project, role }: ProjectTabProps) {
                     </div>
                     <div className="small muted" style={{ marginTop: 2 }}>
                       {item.botName ? `${item.botName} (@${item.botSlug})` : 'Executor'} · 工具 <code>{item.toolName}</code> ·{' '}
-                      <Link to={`/projects/${project.id}/tickets/${item.ticketId}`}>
+                      <Link to={`/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(item.ticketId)}`}>
                         #{item.ticketShortName ?? item.ticketId.slice(0, 8)} {item.ticketTitle}
                       </Link>{' '}
                       · {relativeTime(item.createdAt)}

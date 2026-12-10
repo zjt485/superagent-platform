@@ -36,13 +36,22 @@ async function pickPort(preferred = 4318): Promise<number> {
   })
 }
 
-async function waitForHealth(url: string, timeoutMs = 30_000): Promise<void> {
+async function waitForHealth(
+  url: string,
+  child: ChildProcess,
+  getExitError: () => string | null,
+  timeoutMs = 30_000,
+): Promise<void> {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
+    const exitErr = getExitError()
+    if (exitErr) {
+      throw new Error(exitErr)
+    }
     const ok = await new Promise<boolean>((resolve) => {
       const req = http.get(url, (res) => {
         res.resume()
-        resolve(res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 500)
+        resolve(res.statusCode === 200)
       })
       req.once('error', () => resolve(false))
       req.setTimeout(1500, () => {
@@ -51,6 +60,10 @@ async function waitForHealth(url: string, timeoutMs = 30_000): Promise<void> {
       })
     })
     if (ok) return
+    if (child.exitCode !== null || child.signalCode !== null) {
+      const tail = getExitError()
+      throw new Error(tail || `Backend exited prematurely (code=${child.exitCode}, signal=${child.signalCode})`)
+    }
     await new Promise((r) => setTimeout(r, 300))
   }
   throw new Error(`Timed out waiting for backend health at ${url}`)
@@ -148,19 +161,26 @@ export class BackendDaemon {
     const child = spawn(process.execPath, [entry], {
       cwd,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       windowsHide: true,
     })
     this.child = child
 
+    let earlyExitMessage: string | null = null
     child.stdout?.on('data', (chunk: Buffer) => this.pushLog(chunk.toString('utf8')))
     child.stderr?.on('data', (chunk: Buffer) => this.pushLog(chunk.toString('utf8')))
     child.once('exit', (code, signal) => {
       this.pushLog(`[daemon] exited code=${code ?? 'null'} signal=${signal ?? 'null'}`)
-      if (this.child === child) this.child = null
+      if (this.child === child) {
+        this.child = null
+        if (!this.stopping) {
+          const tail = this.recentLogs.slice(-15).join('\n')
+          earlyExitMessage = `Backend process exited early (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`
+        }
+      }
     })
 
-    await waitForHealth(`${this.baseUrl}/health`, 30_000)
+    await waitForHealth(`${this.baseUrl}/readyz`, child, () => earlyExitMessage, 90_000)
     return port
   }
 
@@ -178,13 +198,20 @@ export class BackendDaemon {
           // ignore
         }
         resolve()
-      }, 4000)
+      }, 5000)
 
       child.once('exit', () => {
         clearTimeout(timer)
         resolve()
       })
 
+      try {
+        if (child.connected) {
+          child.send({ type: 'shutdown' })
+        }
+      } catch {
+        // ignore IPC send error
+      }
       try {
         child.kill('SIGTERM')
       } catch {

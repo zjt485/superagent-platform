@@ -1,9 +1,10 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createReadStream, type ReadStream } from 'node:fs'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { and, desc, eq } from 'drizzle-orm'
 import { artifacts, mcpServers, type ArtifactRow, type McpServerRow, type McpToolDescriptor } from '../db/schema.js'
 import { newId } from '../domain/ids.js'
-import { badRequest, conflict, notFound } from '../errors.js'
+import { badRequest, conflict, forbidden, notFound } from '../errors.js'
 import { McpClient } from '../core/mcp/client.js'
 import { requireProjectAccess } from './access.js'
 import { audit } from './audit.js'
@@ -40,9 +41,41 @@ function normalizeServerName(raw: string): string {
   return cleaned.slice(0, 48)
 }
 
-function validateEndpoint(transport: 'stdio' | 'streamable_http' | 'sse', endpointOrCmd: string): void {
+const MCP_SECRET_REF_RE = /^MCP_SECRET_[A-Z0-9_]+$/
+
+function validateEnvRefs(envRefs: Record<string, string> | undefined): void {
+  if (!envRefs) return
+  for (const [targetKey, sourceRef] of Object.entries(envRefs)) {
+    if (!targetKey.trim() || /[\r\n\0]/.test(targetKey)) {
+      throw badRequest('MCP envRefs 目标变量名不合法')
+    }
+    if (!MCP_SECRET_REF_RE.test(sourceRef)) {
+      throw badRequest(`MCP envRefs 仅允许引用 MCP_SECRET_* 环境变量（收到 ${sourceRef}）`)
+    }
+  }
+}
+
+function validateEndpoint(
+  deps: Deps,
+  transport: 'stdio' | 'streamable_http' | 'sse',
+  endpointOrCmd: string,
+): void {
+  if (endpointOrCmd.includes('\0')) throw badRequest('MCP 端点或命令包含非法空字节')
   const trimmed = endpointOrCmd.trim()
   if (!trimmed) throw badRequest('请填写 MCP 端点 URL 或命令')
+  if (transport === 'stdio') {
+    if (deps.config.NODE_ENV === 'production') {
+      const allowed = (deps.config.MCP_STDIO_ALLOWED_COMMANDS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const cmdBasename = path.basename(trimmed)
+      if (!allowed.includes(cmdBasename)) {
+        throw badRequest(`生产环境禁止未列入白名单的 stdio MCP 命令: ${cmdBasename}`)
+      }
+    }
+    return
+  }
   if (transport === 'streamable_http' || transport === 'sse') {
     let parsed: URL
     try {
@@ -74,7 +107,8 @@ export async function createMcpServer(
   await requireProjectAccess(deps, projectId, actor.id, actor.isAdmin, 'maintainer')
   const name = normalizeServerName(input.name)
   const transport = input.transport ?? 'streamable_http'
-  validateEndpoint(transport, input.endpointOrCmd)
+  validateEndpoint(deps, transport, input.endpointOrCmd)
+  validateEnvRefs(input.envRefs)
 
   const [existing] = await deps.db
     .select({ id: mcpServers.id })
@@ -128,7 +162,8 @@ export async function updateMcpServer(
 
   const nextTransport = patch.transport ?? existing.transport
   const nextEndpoint = patch.endpointOrCmd !== undefined ? patch.endpointOrCmd.trim() : existing.endpointOrCmd
-  validateEndpoint(nextTransport, nextEndpoint)
+  validateEndpoint(deps, nextTransport, nextEndpoint)
+  validateEnvRefs(patch.envRefs)
   const nextName = patch.name !== undefined ? normalizeServerName(patch.name) : existing.name
 
   const [updated] = await deps.db
@@ -276,14 +311,19 @@ export async function getArtifactFile(
   projectId: string,
   artifactId: string,
   actor: Actor,
-): Promise<{ artifact: ArtifactRow; buffer: Buffer }> {
+): Promise<{ artifact: ArtifactRow; stream: ReadStream }> {
   await requireProjectAccess(deps, projectId, actor.id, actor.isAdmin, 'viewer')
   const [artifact] = await deps.db
     .select()
     .from(artifacts)
     .where(and(eq(artifacts.id, artifactId), eq(artifacts.projectId, projectId)))
   if (!artifact) throw notFound('产物文件不存在')
-  const buffer = await readFile(artifact.storagePath).catch(() => null)
-  if (!buffer) throw notFound('产物文件已丢失')
-  return { artifact, buffer }
+  const allowedDir = path.resolve(deps.config.WORKSPACES_DIR, 'artifacts', projectId)
+  const resolvedPath = path.resolve(artifact.storagePath)
+  if (!resolvedPath.startsWith(`${allowedDir}${path.sep}`)) {
+    throw forbidden('产物文件路径越界')
+  }
+  const info = await stat(resolvedPath).catch(() => null)
+  if (!info || !info.isFile()) throw notFound('产物文件已丢失')
+  return { artifact, stream: createReadStream(resolvedPath) }
 }

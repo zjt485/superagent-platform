@@ -12,6 +12,12 @@
 		-Server
 	}
 
+	handle /v1/projects/*/events/stream {
+		reverse_proxy api:3000 {
+			flush_interval -1
+		}
+	}
+
 	reverse_proxy api:3000 {
 		health_uri /healthz
 		health_interval 15s

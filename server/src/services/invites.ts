@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, gt, isNull, sql } from 'drizzle-orm'
 import QRCode from 'qrcode'
 import type { Deps } from './deps.js'
 import { channels, invites, projectMembers, projects, type InviteRow } from '../db/schema.js'
@@ -152,43 +152,65 @@ export async function acceptInvite(
   token: string,
   user: { id: string; name: string },
 ): Promise<{ projectId: string; role: MemberRole; alreadyMember: boolean }> {
+  const now = deps.now()
   const invite = await findByToken(deps, token)
   if (!invite) throw notFound('邀请无效或已过期')
-  const [project] = await deps.db.select().from(projects).where(eq(projects.id, invite.projectId))
-  if (!project) throw notFound('邀请对应的项目不存在')
-  if (project.status === 'archived') throw conflict('项目已归档，无法加入')
-  if (invite.revokedAt) throw conflict('邀请已被撤销')
-  if (invite.expiresAt.getTime() <= deps.now().getTime()) throw conflict('邀请已过期')
-  if (invite.usedCount >= invite.maxUses) throw conflict('邀请使用次数已用完')
 
-  const [existing] = await deps.db
-    .select()
-    .from(projectMembers)
-    .where(and(eq(projectMembers.projectId, project.id), eq(projectMembers.userId, user.id)))
-  if (existing) return { projectId: project.id, role: existing.role, alreadyMember: true }
+  const result = await deps.db.transaction(async (tx) => {
+    const [project] = await tx.select().from(projects).where(eq(projects.id, invite.projectId))
+    if (!project) throw notFound('邀请对应的项目不存在')
+    if (project.status === 'archived') throw conflict('项目已归档，无法加入')
+    if (invite.revokedAt) throw conflict('邀请已被撤销')
+    if (invite.expiresAt.getTime() <= now.getTime()) throw conflict('邀请已过期')
+    if (invite.usedCount >= invite.maxUses) throw conflict('邀请使用次数已用完')
 
-  const [claimed] = await deps.db
-    .update(invites)
-    .set({ usedCount: sql`${invites.usedCount} + 1` })
-    .where(and(eq(invites.id, invite.id), sql`${invites.usedCount} < ${invites.maxUses}`, sql`${invites.revokedAt} is null`))
-    .returning()
-  if (!claimed) throw conflict('邀请使用次数已用完')
+    const [existing] = await tx
+      .select()
+      .from(projectMembers)
+      .where(and(eq(projectMembers.projectId, project.id), eq(projectMembers.userId, user.id)))
+    if (existing) return { projectId: project.id, role: existing.role, alreadyMember: true }
 
-  await deps.db.insert(projectMembers).values({
-    id: newId(),
-    projectId: project.id,
-    userId: user.id,
-    role: invite.role,
-    invitedBy: invite.createdBy,
-    joinedAt: deps.now(),
+    const [claimed] = await tx
+      .update(invites)
+      .set({ usedCount: sql`${invites.usedCount} + 1` })
+      .where(
+        and(
+          eq(invites.id, invite.id),
+          sql`${invites.usedCount} < ${invites.maxUses}`,
+          isNull(invites.revokedAt),
+          gt(invites.expiresAt, now),
+        ),
+      )
+      .returning()
+    if (!claimed) throw conflict('邀请使用次数已用完或已过期')
+
+    const [inserted] = await tx
+      .insert(projectMembers)
+      .values({
+        id: newId(),
+        projectId: project.id,
+        userId: user.id,
+        role: invite.role,
+        invitedBy: invite.createdBy,
+        joinedAt: now,
+      })
+      .onConflictDoNothing()
+      .returning({ role: projectMembers.role })
+    if (!inserted) {
+      return { projectId: project.id, role: invite.role, alreadyMember: true }
+    }
+    return { projectId: project.id, role: invite.role, alreadyMember: false }
   })
-  await audit(deps, {
-    projectId: project.id,
-    actorId: user.id,
-    actorLabel: user.name,
-    action: 'invite.accepted',
-    target: `invite:${invite.id}`,
-    metadata: { role: invite.role },
-  })
-  return { projectId: project.id, role: invite.role, alreadyMember: false }
+
+  if (!result.alreadyMember) {
+    await audit(deps, {
+      projectId: result.projectId,
+      actorId: user.id,
+      actorLabel: user.name,
+      action: 'invite.accepted',
+      target: `invite:${invite.id}`,
+      metadata: { role: result.role },
+    })
+  }
+  return result
 }

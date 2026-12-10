@@ -31,7 +31,7 @@ function fakeWecom() {
     },
     async createChat(input) {
       created.push(input)
-      return { chatId: 'wc_managed_1' }
+      return { chatId: `wc_managed_${created.length}` }
     },
     async addMembers(input) {
       added.push(input)
@@ -133,5 +133,37 @@ describe('WeCom real scan-to-join', () => {
     expect(accepted.json.group.joined).toBe(true)
     const members = await h.ctx.db.select().from(projectMembers).where(eq(projectMembers.userId, bob.id))
     expect(members[0]?.role).toBe('member')
+  })
+
+  it('allows desktop/dev owner to create a WeCom group via ownerUserId & memberUserIds and persists identity', async () => {
+    const h = await harness()
+    const dev = await loginWithIdentity(h.ctx, 'desktop', { externalId: 'local-owner', name: 'DesktopOwner' })
+    const p1 = await createProject(h.ctx, dev, { name: '桌面建群一' })
+    const p2 = await createProject(h.ctx, dev, { name: '桌面建群二' })
+    await bindRepo(h.ctx, p1.id, dev, { installationId: '1', owner: 'demo-org', name: 'repo-1' })
+    await bindRepo(h.ctx, p2.id, dev, { installationId: '1', owner: 'demo-org', name: 'repo-2' })
+    const fake = fakeWecom()
+    h.ctx.im = { wecom: fake.adapter }
+
+    const session = await createSession(h.ctx, dev.id)
+    const cookie = `sa_session=${session.token}`
+
+    const res1 = await api(h, 'POST', `/v1/projects/${p1.id}/wecom-group`, {
+      cookie,
+      body: { ownerUserId: 'zhangsan', memberUserIds: ['lisi'] },
+    })
+    expect(res1.status).toBe(201)
+    expect(fake.created[0]).toMatchObject({
+      ownerUserId: 'zhangsan',
+      userIds: ['zhangsan', 'lisi'],
+    })
+
+    // Second project can create a WeCom group without re-supplying ownerUserId.
+    const res2 = await api(h, 'POST', `/v1/projects/${p2.id}/wecom-group`, { cookie, body: {} })
+    expect(res2.status).toBe(201)
+    expect(fake.created[1]).toMatchObject({
+      ownerUserId: 'zhangsan',
+      userIds: ['zhangsan'],
+    })
   })
 })

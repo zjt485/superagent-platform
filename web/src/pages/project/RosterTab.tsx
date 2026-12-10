@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api, ApiError, type Bot } from '../../api'
-import { Badge, Button, Card, EmptyState, ErrorNotice, Icon, Modal, Spinner, useAsync, useToast } from '../../components'
-import { initials, relativeTime } from '../../format'
+import { Badge, Button, Card, EmptyState, ErrorNotice, ErrorState, Icon, Modal, Select, Spinner, useAsync, useToast } from '../../components'
+import { botAccent, initials, relativeTime } from '../../format'
 import { canMaintain, type ProjectTabProps } from './types'
 
 export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
@@ -84,10 +84,18 @@ export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
     }
   }
 
-  if (state.loading) {
+  if (state.loading && !state.data) {
     return (
       <Card>
         <Spinner label="正在加载 Bot 团队…" />
+      </Card>
+    )
+  }
+
+  if (state.error && !state.data) {
+    return (
+      <Card>
+        <ErrorState message={state.error} onRetry={state.reload} />
       </Card>
     )
   }
@@ -123,9 +131,11 @@ export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
         ) : (
           <div className="roster-grid">
             {bots.map((bot) => (
-              <div key={bot.id} className="bot-card">
+              <div key={bot.id} className="bot-card" data-accent={botAccent(bot.slug)}>
                 <div className="bot-card__head">
-                  <div className="bot-card__avatar">{initials(bot.name)}</div>
+                  <div className="bot-card__avatar" data-accent={botAccent(bot.slug)}>
+                    {bot.avatar || initials(bot.name)}
+                  </div>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <strong>{bot.name}</strong>
@@ -140,7 +150,9 @@ export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
                 ) : null}
                 <div className="bot-card__meta">
                   <span>模型：{bot.modelConfig.model ?? '项目默认'}</span>
-                  <span>沙箱：{bot.sandboxConfig.mode ?? 'local'} ({bot.sandboxState})</span>
+                  <span>
+                    沙箱：{bot.sandboxConfig.mode === 'docker' ? '容器' : '本地'}（{bot.sandboxState === 'running' ? '运行中' : bot.sandboxState === 'stopped' ? '已停止' : bot.sandboxState}）
+                  </span>
                   {bot.lastActiveAt ? <span>最近活跃：{relativeTime(bot.lastActiveAt)}</span> : null}
                 </div>
                 <div className="bot-card__actions">
@@ -160,7 +172,7 @@ export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
         )}
       </Card>
 
-      <Modal open={createOpen} title="新增数字员工 Bot" onClose={() => setCreateOpen(false)}>
+      <Modal open={createOpen} title="新增数字员工 Bot" onClose={() => !busy && setCreateOpen(false)}>
         <div className="form-stack">
           <div className="form-row">
             <label className="field">
@@ -189,19 +201,25 @@ export function RosterTab({ project, role, onNavigate }: ProjectTabProps) {
             </label>
             <label className="field">
               <span className="field__label">执行沙箱模式</span>
-              <select className="select" value={sandboxMode} onChange={(e) => setSandboxMode(e.target.value as 'local' | 'docker')}>
-                <option value="local">本地隔离目录（开发/轻量）</option>
-                <option value="docker">每 Bot 持久化 Docker 容器</option>
-              </select>
+              <Select
+                ariaLabel="执行沙箱模式"
+                value={sandboxMode}
+                onChange={(value) => setSandboxMode(value as 'local' | 'docker')}
+                options={[
+                  { value: 'local', label: '本地隔离目录（开发/轻量）' },
+                  { value: 'docker', label: '每 Bot 持久化 Docker 容器' },
+                ]}
+              />
             </label>
           </div>
           <label className="field">
             <span className="field__label">人设与职责 Prompt</span>
             <textarea className="textarea" rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} placeholder="说明岗位职责、擅长工具以及何时 handoff 给其他同事…" />
           </label>
+          <ErrorNotice message={error} />
           <div className="form-actions">
-            <Button variant="subtle" onClick={() => setCreateOpen(false)}>取消</Button>
-            <Button variant="primary" loading={busy} disabled={!name.trim() || !roleTitle.trim()} onClick={createCustomBot}>创建 Bot</Button>
+            <Button type="button" variant="subtle" onClick={() => setCreateOpen(false)} disabled={busy}>取消</Button>
+            <Button type="button" variant="primary" loading={busy} disabled={!name.trim() || !roleTitle.trim()} onClick={createCustomBot}>创建 Bot</Button>
           </div>
         </div>
       </Modal>

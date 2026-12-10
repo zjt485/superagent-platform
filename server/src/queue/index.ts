@@ -44,6 +44,9 @@ export function createRedisQueue(config: Config, log: Logger): RedisQueueHandle 
         )
         log.debug({ runId }, 'queued redis run job')
       },
+      async ping() {
+        await connection.ping()
+      },
       async close() {
         await queue.close()
       },

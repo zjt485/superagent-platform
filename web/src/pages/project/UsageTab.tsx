@@ -5,7 +5,7 @@ import type { ProjectTabProps } from './types'
 
 export function UsageTab({ project }: ProjectTabProps) {
   const state = useAsync(() => api.projects.usage(project.id, 30), [project.id])
-  if (state.loading) {
+  if (state.loading && !state.data) {
     return (
       <Card>
         <Spinner label="正在加载用量…" />
@@ -44,7 +44,9 @@ export function UsageTab({ project }: ProjectTabProps) {
             <div className="bar-chart" role="img" aria-label="每日 token 消耗柱状图">
               {series.map((day) => (
                 <div className="bar" key={day.day} title={`${day.day}：${formatNumber(day.tokens)} tokens / ${day.runs} runs`}>
-                  <div className="bar__fill" style={{ height: `${Math.max((day.tokens / max) * 100, 2)}%` }} />
+                  <div className="bar__track">
+                    <div className="bar__fill" style={{ height: `${Math.max((day.tokens / max) * 100, 2)}%` }} />
+                  </div>
                   <span className="bar__label">{day.day.slice(5)}</span>
                 </div>
               ))}

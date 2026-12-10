@@ -13,7 +13,7 @@ import {
   useAsync,
   useToast,
 } from '../components'
-import { ROLE_LABELS, formatCost, formatDate, formatNumber, labelOf, relativeTime, shortId } from '../format'
+import { ROLE_LABELS, formatCost, formatDate, formatNumber, labelOf, relativeTime, safeUrl, shortId } from '../format'
 
 const ACTIVE_STATUSES = ['new', 'triaged', 'planned', 'running', 'waiting_review']
 const INTAKE_LABELS: Record<string, string> = {
@@ -24,7 +24,32 @@ const INTAKE_LABELS: Record<string, string> = {
   duplicate: '重复消息',
 }
 
-function RunItem({ run, onRefresh }: { run: Run; onRefresh: () => void }) {
+function DiffViewer({ diff }: { diff: string }) {
+  const lines = diff.split('\n')
+  return (
+    <pre className="diff-code">
+      {lines.map((line, index) => {
+        const cls =
+          line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')
+            ? 'diff-line diff-line--meta'
+            : line.startsWith('@@')
+              ? 'diff-line diff-line--hunk'
+              : line.startsWith('+')
+                ? 'diff-line diff-line--add'
+                : line.startsWith('-')
+                  ? 'diff-line diff-line--del'
+                  : 'diff-line diff-line--ctx'
+        return (
+          <span key={index} className={cls}>
+            {line || ' '}
+          </span>
+        )
+      })}
+    </pre>
+  )
+}
+
+function RunItem({ run }: { run: Run }) {
   const [open, setOpen] = useState(false)
   const events = useAsync(() => (open ? api.runs.get(run.id).then((result) => result.events) : Promise.resolve([])), [open, run.id])
   const duration =
@@ -48,12 +73,10 @@ function RunItem({ run, onRefresh }: { run: Run; onRefresh: () => void }) {
             {duration} · {formatNumber(run.tokens)} tokens · {formatCost(run.cost)}
           </span>
           <Button
+            type="button"
             size="sm"
             variant="subtle"
-            onClick={() => {
-              setOpen((value) => !value)
-              if (!open) onRefresh()
-            }}
+            onClick={() => setOpen((value) => !value)}
           >
             {open ? '收起日志' : '查看日志'}
           </Button>
@@ -66,7 +89,7 @@ function RunItem({ run, onRefresh }: { run: Run; onRefresh: () => void }) {
       ) : null}
       {open ? (
         <div className="run-card__body">
-          {events.loading ? <Spinner label="加载日志…" /> : null}
+          {events.loading && !events.data ? <Spinner label="加载日志…" /> : null}
           {events.error ? <ErrorNotice message={events.error} /> : null}
           {!events.loading && (events.data?.length ?? 0) === 0 ? <p className="small muted">这个 Run 还没有回传事件。</p> : null}
           {events.data && events.data.length > 0 ? (
@@ -90,6 +113,7 @@ export function TicketPage() {
   const { notify } = useToast()
   const [error, setError] = useState<string | null>(null)
   const [merging, setMerging] = useState(false)
+  const [actionBusy, setActionBusy] = useState<'approve' | 'cancel' | 'retry' | null>(null)
   const state = useAsync(async () => {
     const [detail, project] = await Promise.all([api.tickets.detail(projectId ?? '', ticketId ?? ''), api.projects.get(projectId ?? '')])
     return { detail, role: project.project.role }
@@ -99,8 +123,17 @@ export function TicketPage() {
   const status = state.data?.detail.ticket.status
   useEffect(() => {
     if (!status || !ACTIVE_STATUSES.includes(status)) return
-    const timer = window.setInterval(() => state.reload(), 5000)
-    return () => window.clearInterval(timer)
+    const timer = window.setInterval(() => {
+      if (!document.hidden) state.reload()
+    }, 5000)
+    const onVisibility = () => {
+      if (!document.hidden) state.reload()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [status, state.reload])
 
   if (state.loading && !state.data) {
@@ -126,6 +159,8 @@ export function TicketPage() {
   const canMerge = canMaintain && stage !== 'done' && stage !== 'cancelled' && Boolean(ticket.prUrl || ticket.branch)
 
   const act = async (action: 'approve' | 'cancel' | 'retry') => {
+    if (actionBusy) return
+    setActionBusy(action)
     setError(null)
     try {
       if (action === 'approve') await api.tickets.approve(projectId ?? '', ticket.id)
@@ -136,6 +171,8 @@ export function TicketPage() {
       diffState.reload()
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : '操作失败')
+    } finally {
+      setActionBusy(null)
     }
   }
 
@@ -154,19 +191,21 @@ export function TicketPage() {
     }
   }
 
+  const safePrUrl = safeUrl(ticket.prUrl)
+
   return (
     <>
       <p className="small muted" style={{ marginBottom: 12 }}>
-        <Link to={`/projects/${projectId}?tab=tickets`}>← 返回工单列表</Link>
+        <Link to={`/projects/${encodeURIComponent(projectId ?? '')}?tab=tickets`}>← 返回工单列表</Link>
       </p>
 
-      <section className="ticket-hero">
+      <div className="ticket-hero">
         <div className="ticket-hero__top">
           <div>
             <div className="ticket-meta">
               <code className="mono">#{shortId(ticket.id)}</code>
               <Badge status={stage} label={labelOf(stage)} />
-              <span>优先级 {ticket.priority}</span>
+              <span>优先级 {labelOf(ticket.priority)}</span>
               <span>创建于 {formatDate(ticket.createdAt)}</span>
             </div>
             <h1 style={{ marginTop: 8 }}>{ticket.title}</h1>
@@ -177,8 +216,8 @@ export function TicketPage() {
                   分支 <code className="mono">{ticket.branch}</code>
                 </span>
               ) : null}
-              {ticket.prUrl ? (
-                <a href={ticket.prUrl} target="_blank" rel="noreferrer">
+              {safePrUrl ? (
+                <a href={safePrUrl} target="_blank" rel="noopener noreferrer">
                   打开 PR ↗
                 </a>
               ) : null}
@@ -187,6 +226,7 @@ export function TicketPage() {
           </div>
           <div className="page-header__actions">
             <Button
+              type="button"
               size="sm"
               variant="subtle"
               onClick={() => {
@@ -197,7 +237,14 @@ export function TicketPage() {
               刷新
             </Button>
             {canMaintain && planAwaiting ? (
-              <Button size="sm" variant="primary" onClick={() => void act('approve')}>
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                loading={actionBusy === 'approve'}
+                disabled={actionBusy !== null}
+                onClick={() => void act('approve')}
+              >
                 批准计划并执行
               </Button>
             ) : null}
@@ -218,7 +265,14 @@ export function TicketPage() {
               </ConfirmButton>
             ) : null}
             {canMaintain && retryable ? (
-              <Button size="sm" variant="primary" onClick={() => void act('retry')}>
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                loading={actionBusy === 'retry'}
+                disabled={actionBusy !== null}
+                onClick={() => void act('retry')}
+              >
                 重试
               </Button>
             ) : null}
@@ -243,7 +297,7 @@ export function TicketPage() {
             当前角色 {ROLE_LABELS[role] ?? role}：可以查看工单与运行日志；审批、取消、重试需要 Maintainer 及以上。
           </p>
         ) : null}
-      </section>
+      </div>
 
       <div className="split" style={{ marginTop: 16 }}>
         <div className="stack">
@@ -262,13 +316,13 @@ export function TicketPage() {
               }
             >
               {diffState.data.diffStat ? <pre className="diff-stat">{diffState.data.diffStat}</pre> : null}
-              {diffState.data.diff ? <pre className="diff-code">{diffState.data.diff}</pre> : null}
+              {diffState.data.diff ? <DiffViewer diff={diffState.data.diff} /> : null}
             </Card>
           ) : null}
 
           <Card
             title="Executor Session"
-            extra={<Badge status={detail.session?.status ?? 'idle'} label={detail.session ? detail.session.status : '尚未创建'} />}
+            extra={<Badge status={detail.session?.status ?? 'idle'} label={detail.session ? labelOf(detail.session.status) : '尚未创建'} />}
           >
             {detail.session ? (
               <div className="stack">
@@ -286,10 +340,10 @@ export function TicketPage() {
                     </dd>
                   </div>
                   <div>
-                    <dt>Mandate</dt>
+                    <dt>执行授权</dt>
                     <dd>
                       {detail.mandate
-                        ? `${detail.mandate.strength} · Policy ${detail.mandate.policyVersion} · 范围：${detail.mandate.scope}`
+                        ? `${labelOf(detail.mandate.strength)} · 策略 ${detail.mandate.policyVersion} · 范围：${detail.mandate.scope}`
                         : '—'}
                     </dd>
                   </div>
@@ -301,7 +355,7 @@ export function TicketPage() {
                         <span className="timeline__dot" data-tone={report.status === 'ready' ? 'success' : report.status === 'failed' ? 'danger' : 'info'} />
                         <div className="timeline__content">
                           <strong>
-                            Report · {report.status} · {formatDate(report.createdAt)}
+                            执行报告 · {labelOf(report.status)} · {formatDate(report.createdAt)}
                           </strong>
                           <p>{report.summary}</p>
                           {report.plan ? <p className="small muted">计划：{report.plan.slice(0, 300)}</p> : null}
@@ -311,28 +365,32 @@ export function TicketPage() {
                     ))}
                   </div>
                 ) : (
-                  <EmptyState title="Executor 还没有报告" hint="领取任务后会写入 progress / ready / blocked 等 Report。" />
+                  <EmptyState title="执行器还没有报告" hint="领取任务后会写入进展 / 就绪 / 阻塞等执行报告。" />
                 )}
                 {detail.transcript.length > 0 ? (
                   <div className="message-list">
                     {detail.transcript.slice(-6).map((message, index) => (
                       <div className="message" key={`${message.role}-${index}`}>
                         <div className="message__head">
-                          <span>{message.role === 'assistant' ? 'Executor 报告' : '输入'}</span>
+                          <span>{message.role === 'assistant' ? '执行器报告' : '输入'}</span>
                         </div>
-                        <div className="message__text">{message.content.slice(0, 800)}</div>
+                        <div className="message__text">
+                          {message.content
+                            .replace(/^\[trigger\]\s*/i, '[触发消息] ')
+                            .slice(0, 800)}
+                        </div>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 {detail.inputs.length > 0 ? (
                   <p className="small muted">
-                    已投递 {detail.inputs.filter((input) => input.deliveredAt).length} / {detail.inputs.length} 条 Input
+                    已投递 {detail.inputs.filter((input) => input.deliveredAt).length} / {detail.inputs.length} 条输入
                   </p>
                 ) : null}
               </div>
             ) : (
-              <EmptyState title="还没有 Executor Session" hint="Main Session 接受需求后会为这张工单创建独立 Executor Session。" />
+              <EmptyState title="还没有执行器会话" hint="Main Session 接受需求后会为这张工单创建独立执行会话。" />
             )}
           </Card>
 
@@ -343,19 +401,19 @@ export function TicketPage() {
           ) : null}
 
           <Card
-            title="Session Turns"
+            title="会话轮次"
             extra={
               <span className="small muted">
-                {detail.runs.length} 个 Turn · {detail.runs.filter((run) => run.status === 'succeeded').length} 成功
+                {detail.runs.length} 次运行 · {detail.runs.filter((run) => run.status === 'succeeded').length} 成功
               </span>
             }
           >
             {detail.runs.length === 0 ? (
-              <EmptyState title="还没有 Turn" hint="Executor Session 领取任务后会在这里显示每次模型调用与工具执行。" />
+              <EmptyState title="还没有运行记录" hint="执行器领取任务后会在这里显示每次模型调用与工具执行。" />
             ) : (
               <div className="run-list">
                 {detail.runs.map((run) => (
-                  <RunItem key={run.id} run={run} onRefresh={state.reload} />
+                  <RunItem key={run.id} run={run} />
                 ))}
               </div>
             )}
@@ -419,12 +477,12 @@ export function TicketPage() {
                   <dd>{formatDate(ticket.closedAt)}</dd>
                 </div>
               ) : null}
-              {ticket.prUrl ? (
+              {safePrUrl ? (
                 <div>
                   <dt>Pull Request</dt>
                   <dd>
-                    <a href={ticket.prUrl} target="_blank" rel="noreferrer">
-                      {ticket.prUrl}
+                    <a href={safePrUrl} target="_blank" rel="noopener noreferrer">
+                      {safePrUrl}
                     </a>
                   </dd>
                 </div>

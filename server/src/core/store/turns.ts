@@ -1,4 +1,4 @@
-import { and, asc, eq, max } from 'drizzle-orm'
+import { and, asc, eq, inArray, max } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
 import { sessionTurns, type TurnRow } from '../../db/schema.js'
@@ -59,6 +59,7 @@ export interface FinishTurnInput {
   cost?: number
   exitCode?: number | null
   at: Date
+  requireRunning?: boolean
 }
 
 export async function finishTurn(
@@ -66,6 +67,9 @@ export async function finishTurn(
   id: string,
   input: FinishTurnInput,
 ): Promise<TurnRow | undefined> {
+  const statusCond = input.requireRunning
+    ? eq(sessionTurns.status, 'running')
+    : inArray(sessionTurns.status, ['queued', 'running'])
   const [row] = await db
     .update(sessionTurns)
     .set({
@@ -78,7 +82,7 @@ export async function finishTurn(
       endedAt: input.at,
       heartbeatAt: input.at,
     })
-    .where(eq(sessionTurns.id, id))
+    .where(and(eq(sessionTurns.id, id), statusCond))
     .returning()
   return row
 }

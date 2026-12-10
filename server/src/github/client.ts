@@ -39,6 +39,7 @@ async function githubApiRequest<T>(
       ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
+    signal: init.signal ?? AbortSignal.timeout(15_000),
   })
   if (response.status === 404 && allow404) return {} as T
   if (!response.ok) {

@@ -8,7 +8,11 @@ import { createBot, getBot, installRdBotTemplates, listBots, updateBot } from '.
 const modelConfigSchema = z
   .object({
     baseUrl: z.string().url().optional(),
-    apiKeyRef: z.string().max(120).optional(),
+    apiKeyRef: z
+      .string()
+      .max(120)
+      .regex(/^LLM_KEY_[A-Z0-9_]+$/, 'apiKeyRef 必须匹配 LLM_KEY_[A-Z0-9_]+')
+      .optional(),
     model: z.string().min(1).max(120).optional(),
     temperature: z.number().min(0).max(2).optional(),
     maxOutputTokens: z.number().int().min(256).max(65536).optional(),
@@ -27,7 +31,11 @@ const toolPolicySchema = z
 const sandboxConfigSchema = z
   .object({
     mode: z.enum(['local', 'docker']).optional(),
-    image: z.string().max(200).optional(),
+    image: z
+      .string()
+      .max(200)
+      .regex(/^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+)?$/, '镜像名称格式不合法')
+      .optional(),
     memoryMb: z.number().int().min(256).max(16384).optional(),
     cpus: z.number().min(0.25).max(8).optional(),
     browserEnabled: z.boolean().optional(),
@@ -98,21 +106,21 @@ export function registerBotRoutes(app: FastifyInstance, ctx: AppContext): void {
     const user = requireUser(request)
     const projectId = uuidParam(request)
     await requireProjectAccess(ctx, projectId, user.id, user.isAdmin)
-    return { bot: await getBot(ctx, projectId, pathParam(request, 'botId')) }
+    return { bot: await getBot(ctx, projectId, uuidParam(request, 'botId')) }
   })
 
   app.patch('/v1/projects/:id/bots/:botId', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
     const body = parseBody(updateBotSchema, request)
-    const bot = await updateBot(ctx, projectId, pathParam(request, 'botId'), user, body)
+    const bot = await updateBot(ctx, projectId, uuidParam(request, 'botId'), user, body)
     return { bot }
   })
 
   app.delete('/v1/projects/:id/bots/:botId', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
-    const bot = await updateBot(ctx, projectId, pathParam(request, 'botId'), user, { status: 'archived' })
+    const bot = await updateBot(ctx, projectId, uuidParam(request, 'botId'), user, { status: 'archived' })
     return { bot }
   })
 }

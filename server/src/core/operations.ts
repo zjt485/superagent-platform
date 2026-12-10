@@ -155,56 +155,63 @@ export async function approveTicketPlan(
   actor: { id: string; name: string },
   comment?: string,
 ): Promise<TicketRow> {
-  const [ticket] = await ctx.db
-    .select()
-    .from(tickets)
-    .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
-  if (!ticket) throw notFound('工单不存在')
-  const stage = (ticket.stage ?? 'queued') as TicketStage
-  if (stage !== 'plan_review') throw conflict(`工单当前处于 ${stage} 阶段，无法批准计划`)
-
   const at = ctx.now()
-  await ctx.db.insert(approvals).values({
-    id: newId(),
-    projectId,
-    ticketId: ticket.id,
-    kind: 'plan',
-    actorId: actor.id,
-    decision: 'approved',
-    comment: comment ?? null,
-    createdAt: at,
+  const { ticket, updated, turn } = await ctx.db.transaction(async (tx) => {
+    const d = tx as unknown as typeof ctx.db
+    const [existing] = await tx
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
+    if (!existing) throw notFound('工单不存在')
+    const stage = (existing.stage ?? 'queued') as TicketStage
+    if (stage !== 'plan_review') throw conflict(`工单当前处于 ${stage} 阶段，无法批准计划`)
+
+    const next = nextStage('plan_review', { type: 'approve' })
+    const [transitioned] = await tx
+      .update(tickets)
+      .set({ planApprovedAt: at, stage: next, updatedAt: at })
+      .where(and(eq(tickets.id, existing.id), eq(tickets.stage, 'plan_review')))
+      .returning()
+    if (!transitioned) throw conflict('工单状态已变更，无法批准计划')
+
+    await tx.insert(approvals).values({
+      id: newId(),
+      projectId,
+      ticketId: existing.id,
+      kind: 'plan',
+      actorId: actor.id,
+      decision: 'approved',
+      comment: comment ?? null,
+      createdAt: at,
+    })
+
+    const approvalInput = await insertTicketInput(d, {
+      id: newId(),
+      projectId,
+      ticketId: existing.id,
+      source: 'approval',
+      kind: 'approval',
+      text: comment ? `计划已批准：${comment}` : '计划已批准，请继续执行。',
+      isPerson: true,
+      at,
+    })
+
+    const sessionId = await ensureExecutorSession(d, projectId, existing.id, at)
+    const seq = await nextTurnSeq(d, existing.id)
+    const createdTurn = await insertTurn(d, {
+      id: newId(),
+      projectId,
+      sessionId,
+      ticketId: existing.id,
+      seq,
+      inputIds: [approvalInput.id],
+      at,
+    })
+    const finalTicket = await setTicketStage(d, existing.id, next, at)
+    return { ticket: existing, updated: finalTicket ?? transitioned, turn: createdTurn }
   })
 
-  await ctx.db
-    .update(tickets)
-    .set({ planApprovedAt: at, updatedAt: at })
-    .where(eq(tickets.id, ticket.id))
-
-  const approvalInput = await insertTicketInput(ctx.db, {
-    id: newId(),
-    projectId,
-    ticketId: ticket.id,
-    source: 'approval',
-    kind: 'approval',
-    text: comment ? `计划已批准：${comment}` : '计划已批准，请继续执行。',
-    isPerson: true,
-    at,
-  })
-
-  const sessionId = await ensureExecutorSession(ctx.db, projectId, ticket.id, at)
-  const seq = await nextTurnSeq(ctx.db, ticket.id)
-  const turn = await insertTurn(ctx.db, {
-    id: newId(),
-    projectId,
-    sessionId,
-    ticketId: ticket.id,
-    seq,
-    inputIds: [approvalInput.id],
-    at,
-  })
   await ctx.queue.notify(turn.id).catch(() => {})
-
-  const updated = await setTicketStage(ctx.db, ticket.id, nextStage('plan_review', { type: 'approve' }), at)
   await audit(ctx, {
     projectId,
     actorId: actor.id,
@@ -213,7 +220,7 @@ export async function approveTicketPlan(
     target: `ticket:${ticket.id}`,
     metadata: { turnId: turn.id, comment: comment ?? null },
   })
-  return updated ?? ticket
+  return updated
 }
 
 /** Stop/cancel a ticket, revoking its mandate and cancelling queued/running turns. */
@@ -269,31 +276,53 @@ export async function retryCoreTicket(
   ticketId: string,
   actor: { id: string; name: string },
 ): Promise<TicketRow> {
-  const [ticket] = await ctx.db
-    .select()
-    .from(tickets)
-    .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
-  if (!ticket) throw notFound('工单不存在')
-  const stage = (ticket.stage ?? 'queued') as TicketStage
-  if (stage !== 'failed' && stage !== 'blocked') {
-    throw conflict(`工单当前处于 ${stage} 阶段，只有 failed / blocked 可以重试`)
-  }
-
   const at = ctx.now()
-  const sessionId = await ensureExecutorSession(ctx.db, projectId, ticket.id, at)
-  const seq = await nextTurnSeq(ctx.db, ticket.id)
-  const turn = await insertTurn(ctx.db, {
-    id: newId(),
-    projectId,
-    sessionId,
-    ticketId: ticket.id,
-    seq,
-    inputIds: [],
-    at,
-  })
-  await ctx.queue.notify(turn.id).catch(() => {})
+  const { ticket, updated, turn } = await ctx.db.transaction(async (tx) => {
+    const d = tx as unknown as typeof ctx.db
+    const [existing] = await tx
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.projectId, projectId), eq(tickets.id, ticketId)))
+    if (!existing) throw notFound('工单不存在')
+    const stage = (existing.stage ?? 'queued') as TicketStage
+    let retryableWorking = false
+    if (stage === 'working') {
+      const activeTurns = await tx
+        .select({ id: sessionTurns.id })
+        .from(sessionTurns)
+        .where(and(eq(sessionTurns.ticketId, existing.id), inArray(sessionTurns.status, ['queued', 'running', 'waiting_approval'])))
+        .limit(1)
+      retryableWorking = activeTurns.length === 0
+    }
+    if (stage !== 'failed' && stage !== 'blocked' && !retryableWorking) {
+      throw conflict(`工单当前处于 ${stage} 阶段，只有 failed / blocked 可以重试`)
+    }
 
-  const updated = await setTicketStage(ctx.db, ticket.id, nextStage(stage, { type: 'retry' }), at)
+    const next: TicketStage = stage === 'working' ? 'queued' : nextStage(stage, { type: 'retry' })
+    const [claimed] = await tx
+      .update(tickets)
+      .set({ stage: next, updatedAt: at })
+      .where(and(eq(tickets.id, existing.id), inArray(tickets.stage, ['failed', 'blocked', 'working'])))
+      .returning()
+    if (!claimed) throw conflict('工单状态已变更，无法重试')
+
+    const sessionId = await ensureExecutorSession(d, projectId, existing.id, at)
+    const seq = await nextTurnSeq(d, existing.id)
+    const createdTurn = await insertTurn(d, {
+      id: newId(),
+      projectId,
+      sessionId,
+      ticketId: existing.id,
+      botId: existing.botId,
+      seq,
+      inputIds: [],
+      at,
+    })
+    const finalTicket = await setTicketStage(d, existing.id, next, at)
+    return { ticket: existing, updated: finalTicket ?? claimed, turn: createdTurn }
+  })
+
+  await ctx.queue.notify(turn.id).catch(() => {})
   await audit(ctx, {
     projectId,
     actorId: actor.id,
@@ -302,7 +331,7 @@ export async function retryCoreTicket(
     target: `ticket:${ticket.id}`,
     metadata: { turnId: turn.id },
   })
-  return updated ?? ticket
+  return updated
 }
 
 /** Deliver an asynchronous input (e.g. GitHub PR comment) to a ticket and resume it if idle/review/done. */

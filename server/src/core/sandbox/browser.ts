@@ -1,8 +1,9 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Database } from '../../db/client.js'
 import { artifacts } from '../../db/schema.js'
 import { newId } from '../../domain/ids.js'
+import { assertSafeHttpUrl, readTextWithLimit, safeFetch } from '../../security/net.js'
 
 export interface BrowserToolEvent {
   type: string
@@ -34,24 +35,20 @@ interface PlaywrightPageLike {
   screenshot(opts?: { fullPage?: boolean; type?: 'png' | 'jpeg' }): Promise<Buffer>
 }
 
+interface PlaywrightRouteLike {
+  request(): { url(): string }
+  continue(): Promise<void>
+  abort(): Promise<void>
+}
+
 interface PlaywrightContextLike {
   pages(): PlaywrightPageLike[]
   newPage(): Promise<PlaywrightPageLike>
+  route?(pattern: string, handler: (route: PlaywrightRouteLike) => Promise<void> | void): Promise<void>
   close(): Promise<void>
 }
 
-function assertHttpUrl(raw: string): URL {
-  let parsed: URL
-  try {
-    parsed = new URL(raw)
-  } catch {
-    throw new Error(`invalid URL: ${raw}`)
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`unsupported URL scheme: ${parsed.protocol}`)
-  }
-  return parsed
-}
+const MAX_BROWSER_HTML_BYTES = 2 * 1024 * 1024
 
 function stripHtmlToText(html: string): { title: string; text: string; links: Array<{ text: string; href: string }> } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
@@ -123,10 +120,12 @@ function renderFallbackSvg(input: { url: string; title: string; snippet: string;
  */
 export class BrowserToolRunner {
   private readonly fetchImpl: typeof fetch
+  private readonly customFetch: boolean
   private readonly now: () => Date
   private context: PlaywrightContextLike | null = null
   private page: PlaywrightPageLike | null = null
   private playwrightUnavailable = false
+  private ephemeralProfileDir: string | null = null
 
   private currentUrl = 'about:blank'
   private currentTitle = ''
@@ -137,6 +136,7 @@ export class BrowserToolRunner {
 
   constructor(private readonly options: BrowserRunnerOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.customFetch = Boolean(options.fetchImpl)
     this.now = options.now ?? (() => new Date())
     if (options.preferPlaywright === false) this.playwrightUnavailable = true
   }
@@ -144,40 +144,76 @@ export class BrowserToolRunner {
   private async ensurePlaywrightPage(): Promise<PlaywrightPageLike | null> {
     if (this.playwrightUnavailable) return null
     if (this.page) return this.page
+    let pw: {
+      chromium?: {
+        launchPersistentContext(
+          userDataDir: string,
+          options?: Record<string, unknown>,
+        ): Promise<PlaywrightContextLike>
+      }
+    }
     try {
       const moduleName = 'playwright'
-      const pw = (await import(moduleName)) as {
-        chromium?: {
-          launchPersistentContext(
-            userDataDir: string,
-            options?: Record<string, unknown>,
-          ): Promise<PlaywrightContextLike>
-        }
-      }
+      pw = (await import(moduleName)) as typeof pw
       if (!pw?.chromium?.launchPersistentContext) {
         this.playwrightUnavailable = true
         return null
       }
-      const profileDir = path.resolve(
-        this.options.botHomeDir ?? path.join(this.options.rootDir, 'browser-profiles', this.options.botId ?? 'default'),
-        '.browser-profile',
-      )
-      await mkdir(profileDir, { recursive: true })
-      this.context = await pw.chromium.launchPersistentContext(profileDir, {
-        headless: true,
-        viewport: { width: 1280, height: 800 },
-      })
-      const existing = this.context.pages()
-      this.page = existing[0] ?? (await this.context.newPage())
-      return this.page
     } catch {
       this.playwrightUnavailable = true
       return null
     }
+
+    const baseDir = path.resolve(
+      this.options.botHomeDir ?? path.join(this.options.rootDir, 'browser-profiles', this.options.botId ?? 'default'),
+    )
+    const primaryProfileDir = path.join(baseDir, '.browser-profile')
+    let context: PlaywrightContextLike | null = null
+    try {
+      await mkdir(primaryProfileDir, { recursive: true })
+      context = await pw.chromium.launchPersistentContext(primaryProfileDir, {
+        headless: true,
+        viewport: { width: 1280, height: 800 },
+      })
+    } catch {
+      // Transient profile lock (e.g., concurrent turn for same bot): retry once with an ephemeral profile dir.
+      try {
+        const ephemeral = path.join(baseDir, `.browser-profile-${process.pid}-${newId().slice(0, 8)}`)
+        await mkdir(ephemeral, { recursive: true })
+        context = await pw.chromium.launchPersistentContext(ephemeral, {
+          headless: true,
+          viewport: { width: 1280, height: 800 },
+        })
+        this.ephemeralProfileDir = ephemeral
+      } catch {
+        return null
+      }
+    }
+
+    if (typeof context.route === 'function') {
+      await context.route('**/*', async (route) => {
+        const reqUrl = route.request().url()
+        if (reqUrl === 'about:blank' || reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+          await route.continue()
+          return
+        }
+        try {
+          await assertSafeHttpUrl(reqUrl)
+          await route.continue()
+        } catch {
+          await route.abort()
+        }
+      })
+    }
+
+    this.context = context
+    const existing = this.context.pages()
+    this.page = existing[0] ?? (await this.context.newPage())
+    return this.page
   }
 
   async open(url: string): Promise<{ url: string; title: string; engine: 'playwright' | 'http'; excerpt: string; linksCount: number }> {
-    const parsed = assertHttpUrl(url)
+    const parsed = await assertSafeHttpUrl(url, { skipDnsLookup: this.customFetch })
     const page = await this.ensurePlaywrightPage()
     if (page) {
       await page.goto(parsed.toString(), { waitUntil: 'domcontentloaded', timeout: 25_000 })
@@ -193,12 +229,17 @@ export class BrowserToolRunner {
       }
     }
 
-    const res = await this.fetchImpl(parsed.toString(), {
-      headers: { 'user-agent': 'Superagent-Bot-Browser/1.0' },
-      redirect: 'follow',
-    })
+    const res = await safeFetch(
+      parsed.toString(),
+      {
+        fetchImpl: this.fetchImpl,
+        timeoutMs: 25_000,
+        headers: { 'user-agent': 'Superagent-Bot-Browser/1.0' },
+      },
+      { skipDnsLookup: this.customFetch },
+    )
     if (!res.ok) throw new Error(`HTTP ${res.status} loading ${parsed.toString()}`)
-    const html = await res.text()
+    const html = await readTextWithLimit(res, MAX_BROWSER_HTML_BYTES)
     const extracted = stripHtmlToText(html)
     this.currentUrl = res.url || parsed.toString()
     this.currentTitle = extracted.title
@@ -230,6 +271,7 @@ export class BrowserToolRunner {
     )
     if (matchedLink && this.currentUrl !== 'about:blank') {
       const nextUrl = new URL(matchedLink.href, this.currentUrl).toString()
+      await assertSafeHttpUrl(nextUrl, { skipDnsLookup: this.customFetch })
       const opened = await this.open(nextUrl)
       return { ok: true, url: opened.url, title: opened.title, note: `followed link ${matchedLink.href}` }
     }
@@ -363,6 +405,10 @@ export class BrowserToolRunner {
       await this.context.close().catch(() => {})
       this.context = null
       this.page = null
+    }
+    if (this.ephemeralProfileDir) {
+      await rm(this.ephemeralProfileDir, { recursive: true, force: true }).catch(() => {})
+      this.ephemeralProfileDir = null
     }
   }
 }

@@ -157,6 +157,21 @@ export async function updateRoutine(
     .where(and(eq(routines.id, routineId), eq(routines.projectId, projectId)))
   if (!existing) throw notFound('定时巡检任务不存在')
 
+  if (patch.botId !== undefined && patch.botId !== null) {
+    const [bot] = await deps.db
+      .select({ id: bots.id })
+      .from(bots)
+      .where(and(eq(bots.id, patch.botId), eq(bots.projectId, projectId)))
+    if (!bot) throw badRequest('指定的 Bot 不属于当前项目')
+  }
+  if (patch.roomId !== undefined && patch.roomId !== null) {
+    const [room] = await deps.db
+      .select({ id: rooms.id })
+      .from(rooms)
+      .where(and(eq(rooms.id, patch.roomId), eq(rooms.projectId, projectId)))
+    if (!room) throw badRequest('指定的协作房间不属于当前项目')
+  }
+
   const at = deps.now()
   const triggerType = patch.triggerType ?? existing.triggerType
   const timezone = patch.timezone !== undefined ? patch.timezone.trim() || 'Asia/Shanghai' : existing.timezone

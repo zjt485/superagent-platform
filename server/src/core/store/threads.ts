@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, lt, or } from 'drizzle-orm'
+import { and, asc, eq, isNull, lt, or, sql } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
 import { threads, type ThreadRow } from '../../db/schema.js'
@@ -17,17 +17,29 @@ export interface TouchThreadInput extends ThreadScope {
 /** Create the thread on first use and refresh last_trigger_at afterwards. */
 export async function touchThread(db: Database, input: TouchThreadInput): Promise<void> {
   const now = input.at
+  const values = {
+    id: newId(),
+    projectId: input.projectId,
+    channelId: input.channelId,
+    threadKey: input.threadKey,
+    lastTriggerAt: now,
+    createdAt: now,
+    updatedAt: now,
+  }
+  if (input.channelId === null) {
+    await db
+      .insert(threads)
+      .values(values)
+      .onConflictDoUpdate({
+        target: [threads.projectId, threads.threadKey],
+        targetWhere: isNull(threads.channelId),
+        set: { lastTriggerAt: now, updatedAt: now },
+      })
+    return
+  }
   await db
     .insert(threads)
-    .values({
-      id: newId(),
-      projectId: input.projectId,
-      channelId: input.channelId,
-      threadKey: input.threadKey,
-      lastTriggerAt: now,
-      createdAt: now,
-      updatedAt: now,
-    })
+    .values(values)
     .onConflictDoUpdate({
       target: [threads.projectId, threads.channelId, threads.threadKey],
       set: { lastTriggerAt: now, updatedAt: now },
@@ -94,7 +106,7 @@ export async function claimPendingThread(
   })
 }
 
-/** Clear pending + lease after a Router flush (or on failure). */
+/** Clear pending + lease after a Router flush if no pending triggers remain (or on failure). */
 export async function releaseThread(
   db: Database,
   id: string,
@@ -103,7 +115,13 @@ export async function releaseThread(
   await db
     .update(threads)
     .set({
-      routerPending: false,
+      routerPending: sql`exists (
+        select 1 from triggers
+        where triggers.project_id = ${threads.projectId}
+          and triggers.channel_id is not distinct from ${threads.channelId}
+          and triggers.thread_key = ${threads.threadKey}
+          and triggers.disposition = 'pending'
+      )`,
       routerLeaseUntil: null,
       updatedAt: new Date(),
       ...(summary === undefined ? {} : { summary }),

@@ -48,14 +48,18 @@ export function registerWebhookRoutes(app: FastifyInstance, ctx: AppContext): vo
     return { code: 0, processed }
   })
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
   /** Feishu interactive card button callback (approve / reject directly from chat). */
   app.post('/webhooks/feishu/card', { config: limitConfig }, async (request) => {
+    const verificationToken = ctx.config.FEISHU_VERIFICATION_TOKEN
+    if (!verificationToken) {
+      throw new AppError(503, 'internal', 'FEISHU_VERIFICATION_TOKEN 未配置')
+    }
     const payload = (request.body && typeof request.body === 'object' ? request.body : {}) as Record<string, unknown>
-    if (ctx.config.FEISHU_VERIFICATION_TOKEN) {
-      const token = typeof payload.token === 'string' ? payload.token : ''
-      if (!token || !constantTimeEqual(token, ctx.config.FEISHU_VERIFICATION_TOKEN)) {
-        throw unauthorized('飞书卡片回调 token 无效')
-      }
+    const token = typeof payload.token === 'string' ? payload.token : ''
+    if (!token || !constantTimeEqual(token, verificationToken)) {
+      throw unauthorized('飞书卡片回调 token 无效')
     }
     if (payload.type === 'url_verification' && typeof payload.challenge === 'string') {
       return { challenge: payload.challenge }
@@ -65,6 +69,9 @@ export function registerWebhookRoutes(app: FastifyInstance, ctx: AppContext): vo
     const value = (action.value && typeof action.value === 'object' ? action.value : {}) as Record<string, unknown>
     if (value.action !== 'approval' || typeof value.projectId !== 'string' || typeof value.approvalId !== 'string') {
       return { toast: { type: 'info', content: '未识别的卡片动作' } }
+    }
+    if (!UUID_RE.test(value.projectId) || !UUID_RE.test(value.approvalId)) {
+      throw badRequest('卡片审批参数 ID 格式不合法')
     }
     const decision = value.decision === 'approved' ? 'approved' : value.decision === 'rejected' ? 'rejected' : null
     if (!decision) return { toast: { type: 'error', content: '非法审批动作' } }

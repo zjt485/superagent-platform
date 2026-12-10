@@ -96,17 +96,28 @@ const WEEKDAY_MAP: Record<string, number> = {
   Sat: 6,
 }
 
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>()
+
+function formatterForZone(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dateFormatterCache.get(timeZone)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      weekday: 'short',
+      hourCycle: 'h23',
+    })
+    dateFormatterCache.set(timeZone, fmt)
+  }
+  return fmt
+}
+
 function getDateParts(date: Date, timeZone: string): LocalDateParts {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: 'numeric',
-    weekday: 'short',
-    hourCycle: 'h23',
-  })
+  const fmt = formatterForZone(timeZone)
   const parts = fmt.formatToParts(date)
   const get = (type: string) => parts.find((p) => p.type === type)?.value ?? ''
   const rawHour = Number(get('hour'))
@@ -122,7 +133,7 @@ function getDateParts(date: Date, timeZone: string): LocalDateParts {
 
 function validateTimeZone(timeZone: string): string {
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone })
+    formatterForZone(timeZone)
     return timeZone
   } catch {
     return 'UTC'
@@ -131,22 +142,21 @@ function validateTimeZone(timeZone: string): string {
 
 /**
  * Compute the next UTC `Date` strictly after `fromDate` that matches `expr` in
- * `timeZone` (defaults to `Asia/Shanghai`). Searches up to 366 days ahead.
+ * `timeZone` (defaults to `Asia/Shanghai`). Searches up to 4 years ahead.
  */
 export function nextCronDate(expr: string, fromDate: Date, timeZone = 'Asia/Shanghai'): Date {
   const parsed = parseCronExpression(expr)
   const tz = validateTimeZone(timeZone)
   // Start at the beginning of the next whole minute.
   let cursorMs = (Math.floor(fromDate.getTime() / 60_000) + 1) * 60_000
-  const maxMs = cursorMs + 366 * 24 * 60 * 60_000
+  const maxMs = cursorMs + 4 * 366 * 24 * 60 * 60_000
 
   while (cursorMs <= maxMs) {
     const candidate = new Date(cursorMs)
     const p = getDateParts(candidate, tz)
 
     if (!parsed.months.has(p.month)) {
-      // Skip ahead 1 day (minus current hour/minute).
-      cursorMs += (24 - p.hour) * 3_600_000 - p.minute * 60_000
+      cursorMs += Math.max(1, 23 - p.hour) * 3_600_000 - p.minute * 60_000
       continue
     }
 
@@ -162,7 +172,7 @@ export function nextCronDate(expr: string, fromDate: Date, timeZone = 'Asia/Shan
             : domMatch || dowMatch
 
     if (!dayMatches) {
-      cursorMs += (24 - p.hour) * 3_600_000 - p.minute * 60_000
+      cursorMs += Math.max(1, 23 - p.hour) * 3_600_000 - p.minute * 60_000
       continue
     }
 
@@ -178,5 +188,5 @@ export function nextCronDate(expr: string, fromDate: Date, timeZone = 'Asia/Shan
     cursorMs += 60_000
   }
 
-  throw new Error(`Cron 表达式 "${expr}" 在未来一年内没有匹配的执行时间`)
+  throw new Error(`Cron 表达式 "${expr}" 在未来四年内没有匹配的执行时间`)
 }

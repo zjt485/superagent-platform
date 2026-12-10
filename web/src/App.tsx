@@ -1,30 +1,40 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { api, type ProjectSummary } from './api'
 import { RequireAuth, SessionProvider, useSession } from './session'
-import { Icon, ToastProvider } from './components'
+import { BrandMark, ErrorBoundary, Icon, Spinner, ToastProvider } from './components'
 import { ProjectsPage } from './pages/ProjectsPage'
-import { ProjectPage } from './pages/ProjectPage'
-import { TicketPage } from './pages/TicketPage'
-import { DesktopSettingsPage } from './pages/DesktopSettingsPage'
 import { LoginPage } from './pages/LoginPage'
-import { InvitePage } from './pages/InvitePage'
-import { WecomJoinPage } from './pages/WecomJoinPage'
-import { NotFoundPage } from './pages/NotFoundPage'
 import './styles.css'
+
+const ProjectPage = lazy(() => import('./pages/ProjectPage').then((m) => ({ default: m.ProjectPage })))
+const TicketPage = lazy(() => import('./pages/TicketPage').then((m) => ({ default: m.TicketPage })))
+const DesktopSettingsPage = lazy(() => import('./pages/DesktopSettingsPage').then((m) => ({ default: m.DesktopSettingsPage })))
+const InvitePage = lazy(() => import('./pages/InvitePage').then((m) => ({ default: m.InvitePage })))
+const WecomJoinPage = lazy(() => import('./pages/WecomJoinPage').then((m) => ({ default: m.WecomJoinPage })))
+const NotFoundPage = lazy(() => import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })))
 
 type Theme = 'light' | 'dark'
 
 function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() => {
-    const saved = window.localStorage.getItem('sa-theme')
-    return saved === 'dark' ? 'dark' : 'light'
+    try {
+      const saved = window.localStorage.getItem('sa.theme') ?? window.localStorage.getItem('sa-theme')
+      if (saved === 'light' || saved === 'dark') return saved
+      return 'dark'
+    } catch {
+      return 'dark'
+    }
   })
   useEffect(() => {
     document.documentElement.dataset.theme = theme
-    window.localStorage.setItem('sa-theme', theme)
+    try {
+      window.localStorage.setItem('sa.theme', theme)
+    } catch {
+      // ignore storage errors
+    }
     const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#f5f5f7')
+    if (meta) meta.setAttribute('content', theme === 'dark' ? '#090a0d' : '#f8f9fb')
   }, [theme])
   return [theme, () => setTheme((current) => (current === 'dark' ? 'light' : 'dark'))]
 }
@@ -37,6 +47,10 @@ function Shell() {
   const [theme, toggleTheme] = useTheme()
 
   useEffect(() => {
+    if (!user?.id) {
+      setProjects([])
+      return
+    }
     let alive = true
     api.projects
       .list()
@@ -45,36 +59,56 @@ function Shell() {
     return () => {
       alive = false
     }
-  }, [location.pathname])
+  }, [user?.id])
 
   useEffect(() => {
     const onChange = () => {
+      if (!user?.id) return
       void api.projects.list().then((result) => setProjects(result.items)).catch(() => {})
     }
     window.addEventListener('projects:changed', onChange)
     return () => window.removeEventListener('projects:changed', onChange)
-  }, [])
+  }, [user?.id])
 
-  const activeProjectId = location.pathname.match(/^\/projects\/([^/]+)/)?.[1]
+  const projectMatch = location.pathname.match(/^\/projects\/([^/]+)/)
+  const activeProjectId = projectMatch?.[1]
+  const ticketMatch = location.pathname.match(/^\/projects\/[^/]+\/tickets\/([^/]+)/)
+  const activeTicketId = ticketMatch?.[1]
+  const isTicketDetail = Boolean(activeTicketId)
+  const isSettings = location.pathname === '/settings'
+  const activeProject = activeProjectId ? projects.find((project) => project.id === activeProjectId) : undefined
+
+  useEffect(() => {
+    if (isSettings) {
+      document.title = '桌面与通道设置 · Superagent'
+    } else if (isTicketDetail && activeTicketId) {
+      const shortTicket = activeTicketId.replace(/-/g, '').slice(0, 8)
+      document.title = activeProject ? `工单 #${shortTicket} · ${activeProject.name} · Superagent` : `工单 #${shortTicket} · Superagent`
+    } else if (activeProject) {
+      document.title = `${activeProject.name} · Superagent`
+    } else {
+      document.title = 'Superagent 工作台'
+    }
+  }, [isSettings, isTicketDetail, activeTicketId, activeProject])
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="sidebar__brand">
-          <span className="brand-mark">S</span>
+          <BrandMark />
           <div>
             <strong>Superagent</strong>
-            <span>Workspace</span>
+            <span>AI R&amp;D Studio</span>
           </div>
         </div>
         <nav className="sidebar__nav" aria-label="项目导航">
           <div className="nav-section">工作台</div>
           <NavLink to="/" end className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}>
-            <Icon name="home" size={14} />
+            <Icon name="compass" size={14} />
             <span className="nav-link__name">全局工作台</span>
           </NavLink>
           <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? 'nav-link--active' : ''}`}>
-            <Icon name="plug" size={14} />
+            <Icon name="settings" size={14} />
             <span className="nav-link__name">桌面与通道设置</span>
           </NavLink>
           <div className="nav-section" style={{ marginTop: 10 }}>项目</div>
@@ -90,27 +124,25 @@ function Shell() {
               {project.openTickets > 0 ? <span className="tab__count">{project.openTickets}</span> : null}
             </NavLink>
           ))}
-          <button className="nav-link nav-link--action" onClick={() => navigate('/?new=1')}>
+          <button type="button" className="nav-link nav-link--action" onClick={() => navigate('/?new=1')}>
             <Icon name="plus" size={14} />
             <span className="nav-link__name">新建项目</span>
           </button>
         </nav>
         <div className="sidebar__foot">
           <div className="user-chip">
-            <span className="avatar avatar--sm">{user?.name.slice(0, 1).toUpperCase()}</span>
+            <span className="avatar avatar--sm">{(user?.name || '?').slice(0, 1).toUpperCase()}</span>
             <div className="user-chip__meta">
               <strong>{user?.name}</strong>
               <span>{user?.isAdmin ? '平台管理员' : '项目成员'}</span>
             </div>
           </div>
           <div className="sidebar__actions">
-            <button className="icon-btn" onClick={toggleTheme} aria-label="切换主题" title={theme === 'dark' ? '切换到浅色' : '切换到深色'}>
+            <button type="button" className="icon-btn" onClick={toggleTheme} aria-label="切换主题" title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}>
               <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
             </button>
-            <Link className="icon-btn" to="/" aria-label="返回项目列表" title="项目列表">
-              <Icon name="home" size={15} />
-            </Link>
             <button
+              type="button"
               className="icon-btn"
               aria-label="退出登录"
               title="退出登录"
@@ -128,19 +160,54 @@ function Shell() {
         <header className="topbar">
           <div className="topbar__crumbs">
             <Link to="/">控制台</Link>
-            <span aria-hidden>/</span>
-            <strong>{activeProjectId ? projects.find((project) => project.id === activeProjectId)?.name ?? '项目' : '全部项目'}</strong>
+            <Icon name="chevron-right" size={13} />
+            {isSettings ? (
+              <strong>桌面与通道设置</strong>
+            ) : activeProjectId ? (
+              isTicketDetail && activeTicketId ? (
+                <>
+                  <Link to={`/projects/${encodeURIComponent(activeProjectId)}`}>{activeProject?.name ?? '项目'}</Link>
+                  <Icon name="chevron-right" size={13} />
+                  <strong>工单 #{activeTicketId.replace(/-/g, '').slice(0, 8)}</strong>
+                </>
+              ) : (
+                <strong>{activeProject?.name ?? '项目'}</strong>
+              )
+            ) : (
+              <strong>全部项目</strong>
+            )}
           </div>
-          <div className="topbar__actions" />
+          <div className="topbar__actions">
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={toggleTheme}
+              aria-label="切换深浅主题"
+              title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+            >
+              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={13} />
+              <span>{theme === 'dark' ? '浅色' : '深色'}</span>
+            </button>
+          </div>
         </header>
         <main className="content">
-          <Routes>
-            <Route index element={<ProjectsPage />} />
-            <Route path="settings" element={<DesktopSettingsPage />} />
-            <Route path="projects/:projectId" element={<ProjectPage />} />
-            <Route path="projects/:projectId/tickets/:ticketId" element={<TicketPage />} />
-            <Route path="*" element={<NotFoundPage />} />
-          </Routes>
+          <ErrorBoundary resetKey={location.pathname}>
+            <Suspense
+              fallback={
+                <div className="full-page-center">
+                  <Spinner label="正在加载页面…" />
+                </div>
+              }
+            >
+              <Routes>
+                <Route index element={<ProjectsPage />} />
+                <Route path="settings" element={<DesktopSettingsPage />} />
+                <Route path="projects/:projectId" element={<ProjectPage />} />
+                <Route path="projects/:projectId/tickets/:ticketId" element={<TicketPage />} />
+                <Route path="*" element={<NotFoundPage />} />
+              </Routes>
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
     </div>
@@ -160,19 +227,27 @@ export function App() {
     <BrowserRouter>
       <SessionProvider>
         <ToastProvider>
-          <Routes>
-            <Route path="/login" element={<LoginRoute />} />
-            <Route path="/invite/:token" element={<InvitePage />} />
-            <Route path="/join/:token" element={<WecomJoinPage />} />
-            <Route
-              path="/*"
-              element={
-                <RequireAuth>
-                  <Shell />
-                </RequireAuth>
-              }
-            />
-          </Routes>
+          <Suspense
+            fallback={
+              <div className="full-page-center">
+                <Spinner label="正在加载…" />
+              </div>
+            }
+          >
+            <Routes>
+              <Route path="/login" element={<LoginRoute />} />
+              <Route path="/invite/:token" element={<InvitePage />} />
+              <Route path="/join/:token" element={<WecomJoinPage />} />
+              <Route
+                path="/*"
+                element={
+                  <RequireAuth>
+                    <Shell />
+                  </RequireAuth>
+                }
+              />
+            </Routes>
+          </Suspense>
         </ToastProvider>
       </SessionProvider>
     </BrowserRouter>

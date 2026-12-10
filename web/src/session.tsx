@@ -10,6 +10,7 @@ interface SessionContextValue {
   error: string | null
   refresh: () => Promise<void>
   loginDev: (name: string) => Promise<User>
+  loginDesktop: () => Promise<User>
   logout: () => Promise<void>
 }
 
@@ -44,8 +45,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     void refresh()
   }, [refresh])
 
+  useEffect(() => {
+    const onExpired = () => {
+      setSession((current) => (current ? { ...current, user: null } : current))
+    }
+    window.addEventListener('session:expired', onExpired)
+    return () => window.removeEventListener('session:expired', onExpired)
+  }, [])
+
   const loginDev = useCallback(async (name: string) => {
     const result = await api.devLogin(name)
+    const next = await api.session()
+    setSession(next)
+    return result.user
+  }, [])
+
+  const loginDesktop = useCallback(async () => {
+    const result = await api.desktopAutoLogin()
     const next = await api.session()
     setSession(next)
     return result.user
@@ -57,8 +73,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const value = useMemo<SessionContextValue>(
-    () => ({ session, user: session?.user ?? null, loading, error, refresh, loginDev, logout }),
-    [session, loading, error, refresh, loginDev, logout],
+    () => ({ session, user: session?.user ?? null, loading, error, refresh, loginDev, loginDesktop, logout }),
+    [session, loading, error, refresh, loginDev, loginDesktop, logout],
   )
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

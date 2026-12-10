@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, ApiError, subscribeProjectEvents, type Bot, type Room, type Routine } from '../../api'
-import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, Icon, Modal, Spinner, useAsync, useToast } from '../../components'
+import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Icon, Modal, Select, Spinner, useAsync, useToast } from '../../components'
 import { initials, relativeTime } from '../../format'
 import { canMaintain, type ProjectTabProps } from './types'
 
@@ -48,7 +48,7 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
       }
     })
     return unsub
-  }, [project.id])
+  }, [project.id, routinesState.reload])
 
   const createRoutine = async () => {
     if (!name.trim() || !prompt.trim()) return
@@ -142,8 +142,10 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
         </p>
         <ErrorNotice message={error} />
 
-        {routinesState.loading ? (
+        {routinesState.loading && !routinesState.data ? (
           <Spinner label="加载巡检任务…" />
+        ) : routinesState.error && !routinesState.data ? (
+          <ErrorState message={routinesState.error} onRetry={routinesState.reload} />
         ) : items.length === 0 ? (
           <EmptyState
             title="还没有配置定时巡检任务"
@@ -197,7 +199,7 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
                     <span>尚未运行</span>
                   )}
                   {item.lastTicketId ? (
-                    <Link to={`/projects/${project.id}/tickets/${item.lastTicketId}`}>查看最近工单 →</Link>
+                    <Link to={`/projects/${encodeURIComponent(project.id)}/tickets/${encodeURIComponent(item.lastTicketId)}`}>查看最近工单 →</Link>
                   ) : null}
                 </div>
 
@@ -227,7 +229,7 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
         )}
       </Card>
 
-      <Modal open={modalOpen} title="新建 7×24 巡检任务" onClose={() => setModalOpen(false)}>
+      <Modal open={modalOpen} title="新建 7×24 巡检任务" onClose={() => !saving && setModalOpen(false)}>
         <div className="form-stack">
           <label className="field">
             <span className="field__label">任务名称</span>
@@ -247,35 +249,37 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
               placeholder="检查核心测试、安全告警与竞品变更"
             />
           </label>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div className="form-row">
             <label className="field">
               <span className="field__label">触发方式</span>
-              <select
-                className="input"
+              <Select
+                ariaLabel="触发方式"
                 value={triggerType}
-                onChange={(e) => setTriggerType(e.target.value as Routine['triggerType'])}
-              >
-                <option value="cron">Cron 定时触发</option>
-                <option value="repo_event">仓库事件（Push / PR）</option>
-                <option value="webhook">外部 Webhook</option>
-              </select>
+                onChange={(value) => setTriggerType(value as Routine['triggerType'])}
+                options={[
+                  { value: 'cron', label: 'Cron 定时触发' },
+                  { value: 'repo_event', label: '仓库事件（Push / PR）' },
+                  { value: 'webhook', label: '外部 Webhook' },
+                ]}
+              />
             </label>
             <label className="field">
               <span className="field__label">负责 Bot</span>
-              <select className="input" value={botId} onChange={(e) => setBotId(e.target.value)}>
-                <option value="">Router 自动选择</option>
-                {bots.map((bot) => (
-                  <option key={bot.id} value={bot.id}>
-                    {bot.name} (@{bot.slug})
-                  </option>
-                ))}
-              </select>
+              <Select
+                ariaLabel="负责 Bot"
+                value={botId}
+                onChange={setBotId}
+                options={[
+                  { value: '', label: 'Router 自动选择' },
+                  ...bots.map((bot) => ({ value: bot.id, label: `${bot.name} (@${bot.slug})` })),
+                ]}
+              />
             </label>
           </div>
 
           {triggerType === 'cron' ? (
             <>
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
+              <div className="form-row">
                 <label className="field">
                   <span className="field__label">Cron 表达式（5 段：分 时 日 月 周）</span>
                   <input className="input mono" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} />
@@ -287,14 +291,14 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {CRON_PRESETS.map((preset) => (
-                  <Button key={preset.expr} size="sm" variant="subtle" onClick={() => setCronExpr(preset.expr)}>
+                  <Button key={preset.expr} type="button" size="sm" variant="subtle" onClick={() => setCronExpr(preset.expr)}>
                     {preset.label}
                   </Button>
                 ))}
               </div>
             </>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div className="form-row">
               <label className="field">
                 <span className="field__label">监听事件（逗号分隔）</span>
                 <input className="input mono" value={eventList} onChange={(e) => setEventList(e.target.value)} />
@@ -308,14 +312,15 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
 
           <label className="field">
             <span className="field__label">汇报房间</span>
-            <select className="input" value={roomId} onChange={(e) => setRoomId(e.target.value)}>
-              <option value="">默认项目主群</option>
-              {rooms.map((room) => (
-                <option key={room.id} value={room.id}>
-                  {room.name}
-                </option>
-              ))}
-            </select>
+            <Select
+              ariaLabel="汇报房间"
+              value={roomId}
+              onChange={setRoomId}
+              options={[
+                { value: '', label: '默认项目主群' },
+                ...rooms.map((room) => ({ value: room.id, label: room.name })),
+              ]}
+            />
           </label>
 
           <label className="field">
@@ -334,9 +339,10 @@ export function RoutinesTab({ project, role }: ProjectTabProps) {
             <span>即使「一切正常」也推送 IM 通知（默认关闭，仅异常时打扰）</span>
           </label>
 
+          <ErrorNotice message={error} />
           <div className="form-actions">
-            <Button variant="subtle" onClick={() => setModalOpen(false)}>取消</Button>
-            <Button variant="primary" loading={saving} disabled={!name.trim() || !prompt.trim()} onClick={createRoutine}>
+            <Button type="button" variant="subtle" onClick={() => setModalOpen(false)} disabled={saving}>取消</Button>
+            <Button type="button" variant="primary" loading={saving} disabled={!name.trim() || !prompt.trim()} onClick={createRoutine}>
               创建任务
             </Button>
           </div>

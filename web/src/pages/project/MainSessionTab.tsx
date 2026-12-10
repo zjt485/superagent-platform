@@ -22,7 +22,7 @@ function decisionSummary(content: string): string {
 
 export function MainSessionTab({ project }: ProjectTabProps) {
   const state = useAsync<MainSessionView>(() => api.projects.mainSession(project.id), [project.id])
-  if (state.loading) {
+  if (state.loading && !state.data) {
     return (
       <Card>
         <Spinner label="正在加载 Main Session…" />

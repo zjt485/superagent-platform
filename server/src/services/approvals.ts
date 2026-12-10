@@ -100,31 +100,7 @@ export async function decideActionApproval(
   input: DecideApprovalInput,
 ): Promise<{ approval: ActionApprovalRow; resumeTurnId: string }> {
   await requireProjectAccess(ctx, projectId, actor.id, actor.isAdmin, 'maintainer')
-  const [approval] = await ctx.db
-    .select()
-    .from(actionApprovals)
-    .where(and(eq(actionApprovals.projectId, projectId), eq(actionApprovals.id, approvalId)))
-  if (!approval) throw notFound('审批单不存在')
-  if (approval.status !== 'pending') throw conflict(`审批单状态已为 ${approval.status}，无法重复操作`)
-
   const at = ctx.now()
-  const [updated] = await ctx.db
-    .update(actionApprovals)
-    .set({
-      status: input.decision,
-      decidedBy: actor.id,
-      decisionComment: input.comment?.trim() || null,
-      decidedAt: at,
-    })
-    .where(and(eq(actionApprovals.id, approval.id), eq(actionApprovals.status, 'pending')))
-    .returning()
-  if (!updated) throw conflict('审批单已被其他人处理')
-
-  // Mark paused turn as succeeded so the session can run the resume turn.
-  await ctx.db
-    .update(sessionTurns)
-    .set({ status: 'succeeded', endedAt: at })
-    .where(and(eq(sessionTurns.id, approval.turnId), eq(sessionTurns.status, 'waiting_approval')))
 
   const label =
     input.decision === 'approved'
@@ -134,78 +110,115 @@ export async function decideActionApproval(
         : '已拒绝执行'
   const note = input.comment?.trim() ? `${label}（${input.comment.trim()}）` : label
 
-  const approvalInput = await insertTicketInput(ctx.db, {
-    id: newId(),
-    projectId,
-    ticketId: approval.ticketId,
-    source: 'approval',
-    kind: 'approval',
-    text: `${actor.name} 对「${approval.title}」${note}`,
-    isPerson: true,
-    at,
-  })
+  const txResult = await ctx.db.transaction(async (tx) => {
+    const d = tx as unknown as typeof ctx.db
+    const [approval] = await tx
+      .select()
+      .from(actionApprovals)
+      .where(and(eq(actionApprovals.projectId, projectId), eq(actionApprovals.id, approvalId)))
+    if (!approval) throw notFound('审批单不存在')
+    if (approval.status !== 'pending') throw conflict(`审批单状态已为 ${approval.status}，无法重复操作`)
+    if (approval.expiresAt && approval.expiresAt.getTime() <= at.getTime()) {
+      await tx
+        .update(actionApprovals)
+        .set({ status: 'expired' })
+        .where(and(eq(actionApprovals.id, approval.id), eq(actionApprovals.status, 'pending')))
+      throw conflict('审批单已过期，请重新发起任务')
+    }
 
-  const sessionId = await ensureExecutorSession(ctx.db, projectId, approval.ticketId, at)
-  const seq = await nextTurnSeq(ctx.db, approval.ticketId)
-  const resumeTurn = await insertTurn(ctx.db, {
-    id: newId(),
-    projectId,
-    sessionId,
-    ticketId: approval.ticketId,
-    botId: approval.botId,
-    kind: 'resume',
-    seq,
-    inputIds: [approvalInput.id],
-    at,
-  })
-  await ctx.db
-    .update(sessionTurns)
-    .set({
-      input: {
-        inputIds: [approvalInput.id],
-        approvalId: approval.id,
-        sourceTurnId: approval.turnId,
-        decision: input.decision,
-        comment: input.comment?.trim() || null,
-      },
+    const [updated] = await tx
+      .update(actionApprovals)
+      .set({
+        status: input.decision,
+        decidedBy: actor.id,
+        decisionComment: input.comment?.trim() || null,
+        decidedAt: at,
+      })
+      .where(and(eq(actionApprovals.id, approval.id), eq(actionApprovals.status, 'pending')))
+      .returning()
+    if (!updated) throw conflict('审批单已被其他人处理')
+
+    // Mark paused turn as succeeded so the session can run the resume turn.
+    await tx
+      .update(sessionTurns)
+      .set({ status: 'succeeded', endedAt: at })
+      .where(and(eq(sessionTurns.id, approval.turnId), eq(sessionTurns.status, 'waiting_approval')))
+
+    const approvalInput = await insertTicketInput(d, {
+      id: newId(),
+      projectId,
+      ticketId: approval.ticketId,
+      source: 'approval',
+      kind: 'approval',
+      text: `${actor.name} 对「${approval.title}」${note}`,
+      isPerson: true,
+      at,
     })
-    .where(eq(sessionTurns.id, resumeTurn.id))
 
-  const [ticket] = await ctx.db.select().from(tickets).where(eq(tickets.id, approval.ticketId))
-  if (ticket && ticket.stage === 'waiting_approval') {
-    const stageEvent =
-      input.decision === 'approved'
-        ? ({ type: 'approve' } as const)
-        : input.decision === 'revision_requested'
-          ? ({ type: 'revise' } as const)
-          : ({ type: 'reject' } as const)
-    await setTicketStage(ctx.db, ticket.id, nextStage('waiting_approval', stageEvent), at)
-  }
+    const sessionId = await ensureExecutorSession(d, projectId, approval.ticketId, at)
+    const seq = await nextTurnSeq(d, approval.ticketId)
+    const resumeTurn = await insertTurn(d, {
+      id: newId(),
+      projectId,
+      sessionId,
+      ticketId: approval.ticketId,
+      botId: approval.botId,
+      kind: 'resume',
+      seq,
+      inputIds: [approvalInput.id],
+      at,
+    })
+    await tx
+      .update(sessionTurns)
+      .set({
+        input: {
+          inputIds: [approvalInput.id],
+          approvalId: approval.id,
+          sourceTurnId: approval.turnId,
+          decision: input.decision,
+          comment: input.comment?.trim() || null,
+        },
+      })
+      .where(eq(sessionTurns.id, resumeTurn.id))
 
-  await ctx.queue.notify(resumeTurn.id).catch(() => {})
+    const [ticket] = await tx.select().from(tickets).where(eq(tickets.id, approval.ticketId))
+    if (ticket && ticket.stage === 'waiting_approval') {
+      const stageEvent =
+        input.decision === 'approved'
+          ? ({ type: 'approve' } as const)
+          : input.decision === 'revision_requested'
+            ? ({ type: 'revise' } as const)
+            : ({ type: 'reject' } as const)
+      await setTicketStage(d, ticket.id, nextStage('waiting_approval', stageEvent), at)
+    }
+
+    return { approval, updated, resumeTurn, ticket }
+  })
+
+  await ctx.queue.notify(txResult.resumeTurn.id).catch(() => {})
 
   const bus = ctx.events ?? defaultEventBus
   bus.publish(projectId, 'approval.resolved', {
-    approvalId: approval.id,
-    ticketId: approval.ticketId,
+    approvalId: txResult.approval.id,
+    ticketId: txResult.approval.ticketId,
     decision: input.decision,
     actorName: actor.name,
     comment: input.comment?.trim() || null,
-    resumeTurnId: resumeTurn.id,
+    resumeTurnId: txResult.resumeTurn.id,
   })
 
-  if (approval.roomId) {
+  if (txResult.approval.roomId) {
     await appendRoomMessage(ctx.db, {
       projectId,
-      roomId: approval.roomId,
-      threadKey: ticket?.threadKey ?? `room:${approval.roomId}`,
+      roomId: txResult.approval.roomId,
+      threadKey: txResult.ticket?.threadKey ?? `room:${txResult.approval.roomId}`,
       authorKind: 'system',
       kind: 'status',
-      content: `${actor.name} ${note}「${approval.title}」，Bot 正在从断点恢复执行。`,
-      ticketId: approval.ticketId,
-      turnId: resumeTurn.id,
+      content: `${actor.name} ${note}「${txResult.approval.title}」，Bot 正在从断点恢复执行。`,
+      ticketId: txResult.approval.ticketId,
+      turnId: txResult.resumeTurn.id,
       syncToIm: true,
-      dedupeKey: `approval-resolved:${approval.id}`,
+      dedupeKey: `approval-resolved:${txResult.approval.id}`,
       at,
       events: bus,
     })
@@ -216,9 +229,13 @@ export async function decideActionApproval(
     actorId: actor.id,
     actorLabel: actor.name,
     action: `approval.${input.decision}`,
-    target: `approval:${approval.id}`,
-    metadata: { ticketId: approval.ticketId, toolName: approval.toolName, resumeTurnId: resumeTurn.id },
+    target: `approval:${txResult.approval.id}`,
+    metadata: {
+      ticketId: txResult.approval.ticketId,
+      toolName: txResult.approval.toolName,
+      resumeTurnId: txResult.resumeTurn.id,
+    },
   })
 
-  return { approval: updated, resumeTurnId: resumeTurn.id }
+  return { approval: txResult.updated, resumeTurnId: txResult.resumeTurn.id }
 }

@@ -1,6 +1,7 @@
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
+import { isUniqueViolation } from '../../db/errors.js'
 import {
   bots,
   decisions,
@@ -55,15 +56,6 @@ export class RouterApplyError extends Error {
   }
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === '23505'
-  )
-}
-
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 async function resolveAssignedBot(
@@ -111,8 +103,9 @@ export async function applyRouterOutput(
   validateRouterOutput(input.output, input.batch.map((trigger) => trigger.id))
   const byId = new Map(input.batch.map((trigger) => [trigger.id, trigger]))
   const nextShortName = input.shortName ?? ticketShortName
+  const pendingEvents: Array<{ projectId: string; type: 'room.message'; payload: Record<string, unknown> }> = []
 
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     const d = tx as unknown as Database
     const existing = await tx
       .select({ triggerId: decisions.triggerId })
@@ -157,10 +150,12 @@ export async function applyRouterOutput(
 
       if (item.action === 'ignore') {
         await setTriggerDisposition(d, trigger.id, 'ignored')
+        await setTriggerEvaluation(d, trigger.id, input.runId)
         continue
       }
       if (item.action === 'command') {
         await setTriggerDisposition(d, trigger.id, 'command')
+        await setTriggerEvaluation(d, trigger.id, input.runId)
         continue
       }
 
@@ -182,27 +177,29 @@ export async function applyRouterOutput(
         let created = false
         for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
           try {
-            await insertTicket(d, {
-              id: ticketId,
-              projectId: input.projectId,
-              channelId: input.channelId,
-              roomId: trigger.roomId ?? null,
-              botId: assignedBot?.id ?? null,
-              handoffChainId: chainId,
-              handoffHop: trigger.handoffHop ?? 0,
-              routineId,
-              threadKey: input.threadKey,
-              requesterId: trigger.actorUserId,
-              requesterName: trigger.actorName,
-              title,
-              body: item.body ?? trigger.text,
-              shortName,
-              stage: 'queued',
-              branch: branchName(shortName),
-              baseRef: null,
-              policyVersion: input.policyVersion,
-              originTriggerId: trigger.id,
-              at: input.at,
+            await tx.transaction(async (sp) => {
+              await insertTicket(sp as unknown as Database, {
+                id: ticketId,
+                projectId: input.projectId,
+                channelId: input.channelId,
+                roomId: trigger.roomId ?? null,
+                botId: assignedBot?.id ?? null,
+                handoffChainId: chainId,
+                handoffHop: trigger.handoffHop ?? 0,
+                routineId,
+                threadKey: input.threadKey,
+                requesterId: trigger.actorUserId,
+                requesterName: trigger.actorName,
+                title,
+                body: item.body ?? trigger.text,
+                shortName,
+                stage: 'queued',
+                branch: branchName(shortName),
+                baseRef: null,
+                policyVersion: input.policyVersion,
+                originTriggerId: trigger.id,
+                at: input.at,
+              })
             })
             created = true
           } catch (error) {
@@ -303,7 +300,11 @@ export async function applyRouterOutput(
             .returning()
           if (rm) {
             const [hydrated] = await hydrateRoomMessages(d, [rm])
-            defaultEventBus.publish(input.projectId, 'room.message', { roomId: trigger.roomId, message: hydrated })
+            pendingEvents.push({
+              projectId: input.projectId,
+              type: 'room.message',
+              payload: { roomId: trigger.roomId, message: hydrated },
+            })
           }
         }
         await setTriggerDisposition(d, trigger.id, 'new_ticket')
@@ -320,10 +321,19 @@ export async function applyRouterOutput(
       if (item.action === 'stop') {
         await setTicketStage(d, ticketId, 'cancelled', input.at)
         await tx
+          .update(mandates)
+          .set({ revokedAt: input.at })
+          .where(and(eq(mandates.ticketId, ticketId), isNull(mandates.revokedAt)))
+        await tx
           .update(sessionTurns)
           .set({ status: 'cancelled', endedAt: input.at })
           .where(and(eq(sessionTurns.ticketId, ticketId), eq(sessionTurns.status, 'queued')))
+        await tx
+          .update(sessionTurns)
+          .set({ cancelRequestedAt: input.at })
+          .where(and(eq(sessionTurns.ticketId, ticketId), eq(sessionTurns.status, 'running')))
         await setTriggerDisposition(d, trigger.id, 'stopped')
+        await setTriggerEvaluation(d, trigger.id, input.runId)
         continue
       }
 
@@ -358,10 +368,16 @@ export async function applyRouterOutput(
           await setTicketStage(d, ticketId, nextStage(current, { type: 'input' }), input.at)
         }
         await setTriggerDisposition(d, trigger.id, 'attached')
+        await setTriggerEvaluation(d, trigger.id, input.runId)
         turnIds.push(turn.id)
       }
     }
 
     return { ticketIds, turnIds, decisionCount: fresh.length }
   })
+
+  for (const ev of pendingEvents) {
+    defaultEventBus.publish(ev.projectId, ev.type, ev.payload)
+  }
+  return result
 }

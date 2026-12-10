@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm'
 
 import type { Database } from '../../db/client.js'
-import { bots, evaluations, roomBots, usage, type ProjectRow, type ThreadRow } from '../../db/schema.js'
+import { bots, evaluations, outboxEvents, roomBots, usage, type ProjectRow, type ThreadRow } from '../../db/schema.js'
 import { newId } from '../../domain/ids.js'
 import { dayKey } from '../../services/usage.js'
 import type { TriggerAddress } from '../domain/types.js'
@@ -104,9 +104,10 @@ export async function flushThread(input: FlushThreadInput): Promise<FlushThreadR
       roleTitle: bot.roleTitle,
     }))
 
-    const tickets = (await listLiveTickets(input.db, input.project.id)).filter(
-      (ticket) => ticket.channelId === input.thread.channelId && ticket.threadKey === input.thread.threadKey,
-    )
+    const tickets = await listLiveTickets(input.db, input.project.id, {
+      channelId: input.thread.channelId,
+      threadKey: input.thread.threadKey,
+    })
     const boardTickets: BoardTicket[] = tickets.map((ticket) => {
       const bot = ticket.botId ? botById.get(ticket.botId) : undefined
       return {
@@ -187,16 +188,44 @@ export async function flushThread(input: FlushThreadInput): Promise<FlushThreadR
     await releaseThread(input.db, input.thread.id, output.summary)
     return { runId, ...applied }
   } catch (error) {
+    const rawMessage = error instanceof Error ? error.message : String(error)
+    const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined
+    const causeText =
+      cause instanceof Error
+        ? cause.message
+        : cause && typeof cause === 'object' && 'message' in cause
+          ? String((cause as { message?: unknown }).message ?? '')
+          : ''
+    const reason = (causeText && !rawMessage.includes(causeText) ? `${rawMessage} (${causeText})` : rawMessage).slice(0, 500)
     await input.db
       .update(evaluations)
       .set({
         status: 'unavailable',
-        reason: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
+        reason,
         endedAt: input.at,
       })
       .where(eq(evaluations.id, runId))
     for (const trigger of batch) {
       await setTriggerDisposition(input.db, trigger.id, 'pending_review')
+    }
+    if (input.thread.channelId !== null) {
+      await input.db
+        .insert(outboxEvents)
+        .values({
+          id: newId(),
+          projectId: input.project.id,
+          channelId: input.thread.channelId,
+          kind: 'error',
+          dedupeKey: `router-fail:${runId}`,
+          payload: {
+            text: `⚠️ 任务路由暂时失败（${reason.slice(0, 160)}），请稍后重试或检查桌面端大模型网络配置。`,
+          },
+          status: 'pending',
+          nextAttemptAt: input.at,
+          createdAt: input.at,
+        })
+        .onConflictDoNothing({ target: outboxEvents.dedupeKey })
+        .catch(() => {})
     }
     await releaseThreadLease(input.db, input.thread.id)
     await releaseThread(input.db, input.thread.id)

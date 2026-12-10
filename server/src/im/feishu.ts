@@ -95,9 +95,12 @@ export class FeishuAdapter implements ImAdapter, OAuthProvider {
   // -------------------------------------------------------------------------
 
   async verifyAndParse(input: ImWebhookInput): Promise<ImWebhookResult> {
+    const encryptKey = this.options.encryptKey
+    if (!encryptKey && !this.options.verificationToken) {
+      throw new AppError(503, 'internal', 'Feishu callback credentials are not configured')
+    }
     const rawBody = input.rawBody.toString('utf8')
     const headers = lowerHeaders(input.headers)
-    const encryptKey = this.options.encryptKey
     const timestamp = headers['x-lark-request-timestamp']
     const nonce = headers['x-lark-request-nonce']
     const signature = headers['x-lark-signature']
@@ -280,7 +283,11 @@ export class FeishuAdapter implements ImAdapter, OAuthProvider {
       'content-type': 'application/json; charset=utf-8',
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     }
-    const response = await this.fetchImpl(`${this.options.apiBase}${path}`, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } })
+    const response = await this.fetchImpl(`${this.options.apiBase}${path}`, {
+      ...init,
+      headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
+      signal: init.signal ?? AbortSignal.timeout(15_000),
+    })
     if (!response.ok) {
       throw new AppError(502, 'internal', `Feishu API ${path} failed with HTTP ${response.status}`)
     }
@@ -328,6 +335,7 @@ export class FeishuAdapter implements ImAdapter, OAuthProvider {
     const accessToken = asString(tokenResponse.access_token) as string
     const response = await this.fetchImpl(`${this.options.apiBase}/open-apis/authen/v1/user_info`, {
       headers: { authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15_000),
     })
     if (!response.ok) throw new AppError(502, 'internal', `Feishu user_info failed with HTTP ${response.status}`)
     const payload = (await response.json().catch(() => ({}))) as Json

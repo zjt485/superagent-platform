@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { and, count, desc, eq, inArray, isNotNull, max, sql, sum } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
 
 import type { AppContext } from '../context.js'
@@ -19,7 +19,7 @@ import { getDesktopSystemStatus } from '../../services/desktop.js'
 import { dayKey } from '../../services/usage.js'
 
 const ACTIVE_STAGES = new Set(['queued', 'working', 'plan_review', 'waiting_approval', 'review', 'answer', 'blocked', 'idle'])
-const RUNNING_STAGES = new Set(['queued', 'working', 'plan_review', 'waiting_approval', 'answer'])
+const RUNNING_STAGE_LIST = ['queued', 'working', 'plan_review', 'waiting_approval', 'answer'] as const
 
 export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/workbench/summary', async (request) => {
@@ -40,7 +40,28 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
             .where(inArray(projects.id, [...roleMap.keys()]))
             .orderBy(desc(projects.updatedAt))
 
-    const system = getDesktopSystemStatus(ctx)
+    const fullSystem = getDesktopSystemStatus(ctx)
+    const system =
+      user.isAdmin || ctx.config.DESKTOP_MODE
+        ? fullSystem
+        : {
+            desktopMode: fullSystem.desktopMode,
+            uptimeSeconds: fullSystem.uptimeSeconds,
+            llm: {
+              runtime: fullSystem.llm.runtime,
+              router: fullSystem.llm.router,
+              model: fullSystem.llm.model,
+              configured: fullSystem.llm.configured,
+            },
+            wecom: {
+              botConfigured: fullSystem.wecom.botConfigured,
+              botName: fullSystem.wecom.botName,
+              wsConnected: fullSystem.wecom.wsConnected,
+              lastConnectedAt: fullSystem.wecom.lastConnectedAt,
+              appConfigured: fullSystem.wecom.appConfigured,
+            },
+            github: fullSystem.github,
+          }
     if (projectRows.length === 0) {
       return {
         system,
@@ -63,50 +84,109 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
 
     const ids = projectRows.map((p) => p.id)
     const today = dayKey(ctx.now())
-    const [repoRows, channelRows, botRows, ticketRows, approvalRows, usageRows] = await Promise.all([
+    const stageExpr = sql<string>`coalesce(${tickets.stage}, case when ${tickets.status} = 'done' then 'done' when ${tickets.status} = 'failed' then 'failed' else 'queued' end)`
+
+    const [
+      repoRows,
+      channelRows,
+      botCountRows,
+      ticketAggRows,
+      runningTicketRows,
+      approvalAggRows,
+      approvalRows,
+      usageRows,
+    ] = await Promise.all([
       ctx.db.select().from(repos).where(inArray(repos.projectId, ids)),
       ctx.db.select().from(channels).where(and(inArray(channels.projectId, ids), eq(channels.status, 'active'))),
-      ctx.db.select().from(bots).where(and(inArray(bots.projectId, ids), eq(bots.status, 'active'))),
-      ctx.db.select().from(tickets).where(inArray(tickets.projectId, ids)).orderBy(desc(tickets.updatedAt)),
+      ctx.db
+        .select({ projectId: bots.projectId, value: count() })
+        .from(bots)
+        .where(and(inArray(bots.projectId, ids), eq(bots.status, 'active')))
+        .groupBy(bots.projectId),
+      ctx.db
+        .select({
+          projectId: tickets.projectId,
+          stage: stageExpr,
+          value: count(),
+          maxUpdatedAt: max(tickets.updatedAt),
+        })
+        .from(tickets)
+        .where(inArray(tickets.projectId, ids))
+        .groupBy(tickets.projectId, stageExpr),
+      ctx.db
+        .select({
+          id: tickets.id,
+          projectId: tickets.projectId,
+          botId: tickets.botId,
+          shortName: tickets.shortName,
+          title: tickets.title,
+          stage: tickets.stage,
+          status: tickets.status,
+          updatedAt: tickets.updatedAt,
+        })
+        .from(tickets)
+        .where(and(inArray(tickets.projectId, ids), inArray(tickets.stage, [...RUNNING_STAGE_LIST]), isNotNull(tickets.botId)))
+        .orderBy(desc(tickets.updatedAt))
+        .limit(40),
+      ctx.db
+        .select({ projectId: actionApprovals.projectId, value: count() })
+        .from(actionApprovals)
+        .where(and(inArray(actionApprovals.projectId, ids), eq(actionApprovals.status, 'pending')))
+        .groupBy(actionApprovals.projectId),
       ctx.db
         .select()
         .from(actionApprovals)
         .where(and(inArray(actionApprovals.projectId, ids), eq(actionApprovals.status, 'pending')))
         .orderBy(desc(actionApprovals.createdAt))
-        .limit(20),
+        .limit(10),
       ctx.db.select().from(usage).where(and(inArray(usage.projectId, ids), eq(usage.day, today))),
     ])
+
+    const activeBotIds = [...new Set([
+      ...runningTicketRows.map((t) => t.botId).filter((v): v is string => Boolean(v)),
+      ...approvalRows.map((a) => a.botId).filter((v): v is string => Boolean(v)),
+    ])]
+    const botRows = activeBotIds.length > 0 ? await ctx.db.select().from(bots).where(inArray(bots.id, activeBotIds)) : []
 
     const repoByProject = new Map(repoRows.map((r) => [r.projectId, r]))
     const channelByProject = new Map(channelRows.map((c) => [c.projectId, c]))
     const botById = new Map(botRows.map((b) => [b.id, b]))
     const projectById = new Map(projectRows.map((p) => [p.id, p]))
+    const botCountByProject = new Map(botCountRows.map((r) => [r.projectId, Number(r.value)]))
+    const approvalsByProject = new Map(approvalAggRows.map((r) => [r.projectId, Number(r.value)]))
 
-    const botsByProject = new Map<string, typeof botRows>()
-    for (const bot of botRows) {
-      const list = botsByProject.get(bot.projectId) ?? []
-      list.push(bot)
-      botsByProject.set(bot.projectId, list)
+    const countsByProject = new Map<
+      string,
+      { done: number; running: number; review: number; queued: number; failed: number; total: number; maxTicketUpdatedAt: Date | null }
+    >()
+    for (const row of ticketAggRows) {
+      const entry = countsByProject.get(row.projectId) ?? {
+        done: 0,
+        running: 0,
+        review: 0,
+        queued: 0,
+        failed: 0,
+        total: 0,
+        maxTicketUpdatedAt: null,
+      }
+      const n = Number(row.value)
+      const st = row.stage
+      entry.total += n
+      if (st === 'done') entry.done += n
+      else if (st === 'failed' || st === 'cancelled') entry.failed += n
+      else if (st === 'review') entry.review += n
+      else if (st === 'queued' || st === 'working' || st === 'plan_review' || st === 'waiting_approval' || st === 'answer') {
+        if (st === 'queued') entry.queued += n
+        else entry.running += n
+        if (st === 'plan_review' || st === 'waiting_approval') entry.review += n
+      }
+      if (row.maxUpdatedAt && (!entry.maxTicketUpdatedAt || row.maxUpdatedAt > entry.maxTicketUpdatedAt)) {
+        entry.maxTicketUpdatedAt = row.maxUpdatedAt
+      }
+      countsByProject.set(row.projectId, entry)
     }
 
-    const ticketsByProject = new Map<string, typeof ticketRows>()
-    for (const ticket of ticketRows) {
-      const list = ticketsByProject.get(ticket.projectId) ?? []
-      list.push(ticket)
-      ticketsByProject.set(ticket.projectId, list)
-    }
-
-    const approvalsByProject = new Map<string, number>()
-    for (const item of approvalRows) {
-      approvalsByProject.set(item.projectId, (approvalsByProject.get(item.projectId) ?? 0) + 1)
-    }
-
-    let totalTickets = 0
-    let doneTickets = 0
-    let runningTickets = 0
-    let reviewTickets = 0
-    let failedTickets = 0
-    const activeWorkers: Array<{
+    type ActiveWorkerEntry = {
       projectId: string
       projectName: string
       botId: string
@@ -118,60 +198,60 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
       ticketTitle: string
       stage: string
       updatedAt: Date
-    }> = []
+    }
+    const activeWorkers: ActiveWorkerEntry[] = []
+    const workersByProject = new Map<string, ActiveWorkerEntry[]>()
+    for (const t of runningTicketRows) {
+      if (!t.botId) continue
+      const bot = botById.get(t.botId)
+      const proj = projectById.get(t.projectId)
+      if (!bot || !proj) continue
+      const list = workersByProject.get(t.projectId) ?? []
+      if (list.length >= 6) continue
+      const entry: ActiveWorkerEntry = {
+        projectId: proj.id,
+        projectName: proj.name,
+        botId: bot.id,
+        slug: bot.slug,
+        name: bot.name,
+        avatar: bot.avatar,
+        ticketId: t.id,
+        ticketShortName: t.shortName,
+        ticketTitle: t.title,
+        stage: t.stage ?? t.status,
+        updatedAt: t.updatedAt,
+      }
+      list.push(entry)
+      workersByProject.set(t.projectId, list)
+      activeWorkers.push(entry)
+    }
+
+    let totalTickets = 0
+    let doneTickets = 0
+    let runningTickets = 0
+    let reviewTickets = 0
+    let failedTickets = 0
 
     const projectCards = projectRows.map((proj) => {
       const repo = repoByProject.get(proj.id)
       const channel = channelByProject.get(proj.id)
-      const projBots = botsByProject.get(proj.id) ?? []
-      const projTickets = ticketsByProject.get(proj.id) ?? []
-
-      let done = 0
-      let running = 0
-      let review = 0
-      let queued = 0
-      let failed = 0
-      const projActiveWorkers: typeof activeWorkers = []
-
-      for (const t of projTickets) {
-        const st = t.stage ?? (t.status === 'done' ? 'done' : t.status === 'failed' ? 'failed' : 'queued')
-        if (st === 'done') done += 1
-        else if (st === 'failed' || st === 'cancelled') failed += 1
-        else if (st === 'review') review += 1
-        else if (st === 'queued' || st === 'working' || st === 'plan_review' || st === 'waiting_approval' || st === 'answer') {
-          if (st === 'queued') queued += 1
-          else running += 1
-          if (st === 'plan_review' || st === 'waiting_approval') review += 1
-        }
-        if (RUNNING_STAGES.has(st) && t.botId) {
-          const bot = botById.get(t.botId)
-          if (bot && projActiveWorkers.length < 6) {
-            const entry = {
-              projectId: proj.id,
-              projectName: proj.name,
-              botId: bot.id,
-              slug: bot.slug,
-              name: bot.name,
-              avatar: bot.avatar,
-              ticketId: t.id,
-              ticketShortName: t.shortName,
-              ticketTitle: t.title,
-              stage: st,
-              updatedAt: t.updatedAt,
-            }
-            projActiveWorkers.push(entry)
-            activeWorkers.push(entry)
-          }
-        }
+      const c = countsByProject.get(proj.id) ?? {
+        done: 0,
+        running: 0,
+        review: 0,
+        queued: 0,
+        failed: 0,
+        total: 0,
+        maxTicketUpdatedAt: null,
       }
-
-      const total = projTickets.length
-      totalTickets += total
-      doneTickets += done
-      runningTickets += running + queued
-      reviewTickets += review
-      failedTickets += failed
-      const completionRate = total > 0 ? Math.round((done / total) * 100) : 0
+      totalTickets += c.total
+      doneTickets += c.done
+      runningTickets += c.running + c.queued
+      reviewTickets += c.review
+      failedTickets += c.failed
+      const completionRate = c.total > 0 ? Math.round((c.done / c.total) * 100) : 0
+      const updatedAt =
+        c.maxTicketUpdatedAt && c.maxTicketUpdatedAt > proj.updatedAt ? c.maxTicketUpdatedAt : proj.updatedAt
 
       return {
         id: proj.id,
@@ -192,16 +272,17 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
         channel: channel
           ? { provider: channel.provider, name: channel.name, externalChatId: channel.externalChatId }
           : null,
-        botCount: projBots.length,
-        tickets: { total, done, running, review, queued, failed },
+        botCount: botCountByProject.get(proj.id) ?? 0,
+        tickets: { total: c.total, done: c.done, running: c.running, review: c.review, queued: c.queued, failed: c.failed },
         completionRate,
         pendingApprovals: approvalsByProject.get(proj.id) ?? 0,
-        activeWorkers: projActiveWorkers,
-        updatedAt: proj.updatedAt,
+        activeWorkers: workersByProject.get(proj.id) ?? [],
+        updatedAt,
       }
     })
 
-    const todayTokens = usageRows.reduce((sum, r) => sum + Number(r.tokens ?? 0), 0)
+    const todayTokens = usageRows.reduce((acc, r) => acc + Number(r.tokens ?? 0), 0)
+    const totalPendingApprovals = [...approvalsByProject.values()].reduce((acc, n) => acc + n, 0)
 
     return {
       system,
@@ -213,7 +294,7 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
         runningTickets,
         reviewTickets,
         failedTickets,
-        pendingApprovals: approvalRows.length,
+        pendingApprovals: totalPendingApprovals,
         todayTokens,
       },
       projects: projectCards,
@@ -237,70 +318,123 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
     const projectId = uuidParam(request)
     await requireProjectAccess(ctx, projectId, user.id, user.isAdmin)
 
-    const [botRows, ticketRows, turnRows] = await Promise.all([
+    const stageExpr = sql<string>`coalesce(${tickets.stage}, case when ${tickets.status} = 'done' then 'done' when ${tickets.status} = 'failed' then 'failed' else 'queued' end)`
+
+    const [botRows, ticketAggRows, recentTicketRows, [unassignedRow], turnAggRows] = await Promise.all([
       ctx.db.select().from(bots).where(eq(bots.projectId, projectId)),
-      ctx.db.select().from(tickets).where(eq(tickets.projectId, projectId)).orderBy(desc(tickets.updatedAt)),
+      ctx.db
+        .select({
+          botId: tickets.botId,
+          stage: stageExpr,
+          value: count(),
+        })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, projectId), isNotNull(tickets.botId)))
+        .groupBy(tickets.botId, stageExpr),
+      ctx.db
+        .select({
+          id: tickets.id,
+          botId: tickets.botId,
+          shortName: tickets.shortName,
+          title: tickets.title,
+          stage: tickets.stage,
+          status: tickets.status,
+          prUrl: tickets.prUrl,
+          branch: tickets.branch,
+          updatedAt: tickets.updatedAt,
+        })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, projectId), isNotNull(tickets.botId)))
+        .orderBy(desc(tickets.updatedAt))
+        .limit(100),
+      ctx.db
+        .select({ value: count() })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, projectId), sql`${tickets.botId} is null`)),
       ctx.db
         .select({
           botId: sessionTurns.botId,
-          tokens: sessionTurns.tokens,
-          cost: sessionTurns.cost,
-          status: sessionTurns.status,
+          turns: count(),
+          tokens: sum(sessionTurns.tokens),
+          cost: sum(sessionTurns.cost),
         })
         .from(sessionTurns)
-        .where(eq(sessionTurns.projectId, projectId)),
+        .where(and(eq(sessionTurns.projectId, projectId), isNotNull(sessionTurns.botId)))
+        .groupBy(sessionTurns.botId),
     ])
 
-    const ticketsByBot = new Map<string, typeof ticketRows>()
-    const unassignedTickets: typeof ticketRows = []
-    for (const ticket of ticketRows) {
-      if (!ticket.botId) {
-        unassignedTickets.push(ticket)
-        continue
+    const statsByBot = new Map<
+      string,
+      { total: number; done: number; review: number; running: number; waitingApproval: number; failed: number }
+    >()
+    for (const row of ticketAggRows) {
+      if (!row.botId) continue
+      const entry = statsByBot.get(row.botId) ?? {
+        total: 0,
+        done: 0,
+        review: 0,
+        running: 0,
+        waitingApproval: 0,
+        failed: 0,
       }
-      const list = ticketsByBot.get(ticket.botId) ?? []
+      const n = Number(row.value)
+      const st = row.stage
+      entry.total += n
+      if (st === 'done') entry.done += n
+      else if (st === 'failed' || st === 'cancelled') entry.failed += n
+      else if (st === 'waiting_approval') {
+        entry.waitingApproval += n
+        entry.review += n
+      } else if (st === 'review' || st === 'plan_review') {
+        entry.review += n
+      } else if (ACTIVE_STAGES.has(st)) {
+        entry.running += n
+      }
+      statsByBot.set(row.botId, entry)
+    }
+
+    const recentByBot = new Map<string, typeof recentTicketRows>()
+    for (const ticket of recentTicketRows) {
+      if (!ticket.botId) continue
+      const list = recentByBot.get(ticket.botId) ?? []
       list.push(ticket)
-      ticketsByBot.set(ticket.botId, list)
+      recentByBot.set(ticket.botId, list)
     }
 
     const usageByBot = new Map<string, { tokens: number; cost: number; turns: number }>()
-    for (const t of turnRows) {
+    for (const t of turnAggRows) {
       if (!t.botId) continue
-      const prev = usageByBot.get(t.botId) ?? { tokens: 0, cost: 0, turns: 0 }
-      prev.tokens += Number(t.tokens ?? 0)
-      prev.cost += Number(t.cost ?? 0)
-      prev.turns += 1
-      usageByBot.set(t.botId, prev)
+      usageByBot.set(t.botId, {
+        turns: Number(t.turns ?? 0),
+        tokens: Number(t.tokens ?? 0),
+        cost: Number(t.cost ?? 0),
+      })
     }
 
     const workers = botRows.map((bot) => {
-      const list = ticketsByBot.get(bot.id) ?? []
+      const s = statsByBot.get(bot.id) ?? {
+        total: 0,
+        done: 0,
+        review: 0,
+        running: 0,
+        waitingApproval: 0,
+        failed: 0,
+      }
+      const recent = recentByBot.get(bot.id) ?? []
       const u = usageByBot.get(bot.id) ?? { tokens: 0, cost: 0, turns: 0 }
-      let done = 0
-      let review = 0
-      let running = 0
-      let waitingApproval = 0
-      let failed = 0
-      let activeTicket: (typeof list)[number] | null = null
 
-      for (const item of list) {
+      let activeTicket: (typeof recent)[number] | null = null
+      for (const item of recent) {
         const st = item.stage ?? (item.status === 'done' ? 'done' : item.status === 'failed' ? 'failed' : 'queued')
-        if (st === 'done') done += 1
-        else if (st === 'failed' || st === 'cancelled') failed += 1
-        else if (st === 'waiting_approval') {
-          waitingApproval += 1
-          review += 1
-          if (!activeTicket) activeTicket = item
-        } else if (st === 'review' || st === 'plan_review') {
-          review += 1
-          if (!activeTicket && st === 'plan_review') activeTicket = item
-        } else if (ACTIVE_STAGES.has(st)) {
-          running += 1
+        if (st === 'waiting_approval') {
+          activeTicket = item
+          break
+        }
+        if (st === 'plan_review' || (ACTIVE_STAGES.has(st) && st !== 'review')) {
           if (!activeTicket) activeTicket = item
         }
       }
 
-      const total = list.length
       return {
         bot: {
           id: bot.id,
@@ -314,13 +448,13 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
           lastActiveAt: bot.lastActiveAt,
         },
         stats: {
-          total,
-          done,
-          review,
-          running,
-          waitingApproval,
-          failed,
-          completionRate: total > 0 ? Math.round((done / total) * 100) : 0,
+          total: s.total,
+          done: s.done,
+          review: s.review,
+          running: s.running,
+          waitingApproval: s.waitingApproval,
+          failed: s.failed,
+          completionRate: s.total > 0 ? Math.round((s.done / s.total) * 100) : 0,
           turns: u.turns,
           tokens: u.tokens,
           cost: u.cost,
@@ -334,7 +468,7 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
               updatedAt: activeTicket.updatedAt,
             }
           : null,
-        recentTickets: list.slice(0, 5).map((item) => ({
+        recentTickets: recent.slice(0, 5).map((item) => ({
           id: item.id,
           shortName: item.shortName,
           title: item.title,
@@ -348,7 +482,7 @@ export function registerWorkbenchRoutes(app: FastifyInstance, ctx: AppContext): 
 
     return {
       workers,
-      unassignedCount: unassignedTickets.length,
+      unassignedCount: Number(unassignedRow?.value ?? 0),
     }
   })
 }

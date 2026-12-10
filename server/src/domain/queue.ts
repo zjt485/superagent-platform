@@ -2,5 +2,6 @@
 export interface QueuePort {
   driver: 'db' | 'redis'
   notify(runId: string): Promise<void>
+  ping?(): Promise<void>
   close(): Promise<void>
 }

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
-import { parseBody, pathParam, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
+import { parseBody, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
 import { requireProjectAccess } from '../../services/access.js'
 import { decideActionApproval, listActionApprovals } from '../../services/approvals.js'
 
@@ -25,6 +25,6 @@ export function registerApprovalRoutes(app: FastifyInstance, ctx: AppContext): v
     const user = requireUser(request)
     const projectId = uuidParam(request)
     const body = parseBody(decideSchema, request)
-    return decideActionApproval(ctx, projectId, pathParam(request, 'approvalId'), user, body)
+    return decideActionApproval(ctx, projectId, uuidParam(request, 'approvalId'), user, body)
   })
 }

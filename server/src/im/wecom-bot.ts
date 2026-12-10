@@ -1,7 +1,8 @@
 import AiBot, { generateReqId, type MixedMessage, type TextMessage, type VoiceMessage, type WsFrame } from '@wecom/aibot-node-sdk'
-import type { CoreContext } from '../core/operations.js'
+import type { AppContext } from '../app/context.js'
 import type { InboundEvent } from '../domain/message.js'
 import { ingestInboundEvent } from '../services/intake.js'
+import { autoClaimDesktopOwnerWecomId } from '../services/wecom-discovery.js'
 import { hasWecomBot } from '../config.js'
 
 export interface WecomBotStatus {
@@ -76,7 +77,7 @@ export function botEventFromFrame(frame: WsFrame, botName: string): InboundEvent
  * this is the official receive path for group @ mentions. The bot must be
  * added to the group once by its owner (WeCom has no API to do that).
  */
-export function startWecomBot(ctx: CoreContext): WecomBotHandle | null {
+export function startWecomBot(ctx: AppContext): WecomBotHandle | null {
   if (!hasWecomBot(ctx.config)) return null
 
   const client = new AiBot.WSClient({
@@ -95,6 +96,19 @@ export function startWecomBot(ctx: CoreContext): WecomBotHandle | null {
   let wsConnected = false
   let lastConnectedAt: string | null = null
   let lastError: string | null = null
+  const lastGuideReplyAt = new Map<string, number>()
+
+  const shouldSendGuideReply = (chatId: string, cooldownMs: number): boolean => {
+    const now = Date.now()
+    const prev = lastGuideReplyAt.get(chatId)
+    if (prev && now - prev < cooldownMs) return false
+    lastGuideReplyAt.set(chatId, now)
+    if (lastGuideReplyAt.size > 200) {
+      const oldest = lastGuideReplyAt.keys().next().value
+      if (oldest) lastGuideReplyAt.delete(oldest)
+    }
+    return true
+  }
 
   client.on('authenticated', () => {
     wsConnected = true
@@ -113,12 +127,66 @@ export function startWecomBot(ctx: CoreContext): WecomBotHandle | null {
     ctx.log.error({ err: error }, 'wecom smart robot error')
   })
 
+  client.on('event.enter_chat', (frame) => {
+    void (async () => {
+      const userid = frame.body?.from?.userid?.trim()
+      if (userid && ctx.config.DESKTOP_MODE) {
+        await autoClaimDesktopOwnerWecomId(ctx, userid).catch((error) =>
+          ctx.log.warn({ err: error }, 'auto-claim on enter_chat failed'),
+        )
+      }
+      await client
+        .replyWelcome(frame, {
+          msgtype: 'text',
+          text: {
+            content:
+              '你好！已连接到本地 Superagent 桌面工作台。你可以把我拉进任意项目群并 @我 说一句话，即可在桌面端一键绑定项目。',
+          },
+        })
+        .catch(() => {})
+    })()
+  })
+
   const handle = (frame: WsFrame): void => {
     void (async () => {
       const event = botEventFromFrame(frame, ctx.config.WECOM_BOT_NAME)
       if (!event) return
-      const results = await ingestInboundEvent(ctx, event)
       const first = event.messages[0]
+      if (ctx.config.DESKTOP_MODE && first?.sender.externalId) {
+        await autoClaimDesktopOwnerWecomId(ctx, first.sender.externalId).catch(() => false)
+      }
+      const results = await ingestInboundEvent(ctx, event)
+      if (results[0]?.reason === 'not_project_chat' && first) {
+        if (!first.externalChatId.startsWith('p2p:')) {
+          ctx.wecomDiscovery?.record({
+            chatId: first.externalChatId,
+            senderExternalId: first.sender.externalId,
+            lastMessage: first.text.slice(0, 120),
+            seenAt: new Date().toISOString(),
+          })
+          if (shouldSendGuideReply(first.externalChatId, 5 * 60_000)) {
+            await client
+              .sendMessage(wecomBotTargetId(first.externalChatId), {
+                msgtype: 'markdown',
+                markdown: {
+                  content:
+                    '👋 我已加入本群！请打开电脑上的 **Superagent 桌面端**，点击「一键绑定此群」选择对应项目即可开始协作。',
+                },
+              })
+              .catch(() => {})
+          }
+        } else if (shouldSendGuideReply(first.externalChatId, 2 * 60_000)) {
+          await client
+            .sendMessage(wecomBotTargetId(first.externalChatId), {
+              msgtype: 'markdown',
+              markdown: {
+                content:
+                  '👋 已收到消息并完成企业负责人关联！请把我拉进项目群并 @我 说一句话，然后就能在桌面端一键绑定该项目群。',
+              },
+            })
+            .catch(() => {})
+        }
+      }
       ctx.log.info(
         {
           msgId: event.deliveryId,

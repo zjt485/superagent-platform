@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
@@ -7,6 +8,7 @@ import type { SandboxExecResult, SandboxHandle, SandboxProvider, SandboxRunInput
 
 const runExecFile = promisify(execFile)
 const MAX_TOOL_OUTPUT = 20_000
+const DOCKER_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+)?$/
 
 export interface DockerSandboxOptions {
   defaultImage?: string
@@ -16,8 +18,7 @@ export interface DockerSandboxOptions {
 }
 
 function shortBotKey(botId: string): string {
-  const cleaned = botId.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
-  return (cleaned.slice(0, 12) || 'default')
+  return createHash('sha256').update(botId).digest('hex').slice(0, 16)
 }
 
 export function containerNameFor(botId: string): string {
@@ -55,18 +56,26 @@ export class DockerSandboxProvider implements SandboxProvider {
     const name = containerNameFor(input.botId)
     const volume = homeVolumeFor(input.botId)
     const image = input.sandboxConfig?.image || this.defaultImage
+    if (!DOCKER_IMAGE_RE.test(image) || image.startsWith('-')) {
+      throw new Error(`invalid Docker sandbox image: ${image}`)
+    }
     const memoryMb = input.sandboxConfig?.memoryMb ?? this.defaultMemoryMb
     const cpus = input.sandboxConfig?.cpus ?? this.defaultCpus
-    const network = input.sandboxConfig?.networkMode ?? 'bridge'
+    const rawNetwork = input.sandboxConfig?.networkMode
+    const network: 'none' | 'bridge' = rawNetwork === 'bridge' ? 'bridge' : 'none'
     const absWorkspace = path.resolve(input.workspacePath)
 
     const inspected = await this.inspectContainer(name)
-    if (inspected === 'running') {
-      return { mode: 'docker', botId: input.botId, homeDir: '/home/bot', containerId: name }
-    }
-    if (inspected === 'stopped') {
-      await runExecFile(this.docker, ['start', name], { windowsHide: true })
-      return { mode: 'docker', botId: input.botId, homeDir: '/home/bot', containerId: name }
+    if (inspected.state !== 'missing') {
+      const mountedSource = inspected.workspaceSource ? path.resolve(inspected.workspaceSource) : ''
+      if (mountedSource !== absWorkspace) {
+        await runExecFile(this.docker, ['rm', '-f', name], { windowsHide: true }).catch(() => {})
+      } else if (inspected.state === 'running') {
+        return { mode: 'docker', botId: input.botId, homeDir: '/home/bot', containerId: name }
+      } else {
+        await runExecFile(this.docker, ['start', name], { windowsHide: true })
+        return { mode: 'docker', botId: input.botId, homeDir: '/home/bot', containerId: name }
+      }
     }
 
     const args = [
@@ -76,6 +85,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       name,
       '--cap-drop=ALL',
       '--security-opt=no-new-privileges',
+      '--pids-limit=256',
       '--memory',
       `${memoryMb}m`,
       '--cpus',
@@ -191,14 +201,20 @@ export class DockerSandboxProvider implements SandboxProvider {
     return null
   }
 
-  private async inspectContainer(name: string): Promise<'running' | 'stopped' | 'missing'> {
+  private async inspectContainer(name: string): Promise<{ state: 'running' | 'stopped' | 'missing'; workspaceSource: string | null }> {
     try {
-      const { stdout } = await runExecFile(this.docker, ['inspect', '-f', '{{.State.Running}}', name], {
-        windowsHide: true,
-      })
-      return stdout.trim() === 'true' ? 'running' : 'stopped'
+      const { stdout } = await runExecFile(
+        this.docker,
+        ['inspect', '-f', '{{.State.Running}}|{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}', name],
+        { windowsHide: true },
+      )
+      const [runningFlag, source = ''] = stdout.trim().split('|')
+      return {
+        state: runningFlag === 'true' ? 'running' : 'stopped',
+        workspaceSource: source || null,
+      }
     } catch {
-      return 'missing'
+      return { state: 'missing', workspaceSource: null }
     }
   }
 }

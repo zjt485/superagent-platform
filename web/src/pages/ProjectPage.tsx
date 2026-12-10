@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { api, ApiError, type ProjectStatus } from '../api'
-import { Badge, Button, ConfirmButton, ErrorNotice, ErrorState, Icon, PageHeader, Spinner, Tabs, useAsync, useToast } from '../components'
+import { Badge, Button, Card, ConfirmButton, ErrorBoundary, ErrorNotice, ErrorState, Icon, PageHeader, Spinner, Tabs, useAsync, useToast, type IconName } from '../components'
 import { labelOf } from '../format'
 import { canMaintain, isOwner, type ProjectTabProps } from './project/types'
 import { OverviewTab } from './project/OverviewTab'
@@ -10,20 +10,30 @@ import { RosterTab } from './project/RosterTab'
 import { InboxTab } from './project/InboxTab'
 import { RoutinesTab } from './project/RoutinesTab'
 import { ConnectorsTab } from './project/ConnectorsTab'
-import { MainSessionTab } from './project/MainSessionTab'
-import { TicketsTab } from './project/TicketsTab'
-import { MembersTab } from './project/MembersTab'
-import { ChannelTab } from './project/ChannelTab'
-import { RepoTab } from './project/RepoTab'
-import { InvitesTab } from './project/InvitesTab'
-import { SettingsTab } from './project/SettingsTab'
-import { AuditTab } from './project/AuditTab'
-import { UsageTab } from './project/UsageTab'
+
+const MainSessionTab = lazy(() => import('./project/MainSessionTab').then((m) => ({ default: m.MainSessionTab })))
+const TicketsTab = lazy(() => import('./project/TicketsTab').then((m) => ({ default: m.TicketsTab })))
+const MembersTab = lazy(() => import('./project/MembersTab').then((m) => ({ default: m.MembersTab })))
+const ChannelTab = lazy(() => import('./project/ChannelTab').then((m) => ({ default: m.ChannelTab })))
+const RepoTab = lazy(() => import('./project/RepoTab').then((m) => ({ default: m.RepoTab })))
+const InvitesTab = lazy(() => import('./project/InvitesTab').then((m) => ({ default: m.InvitesTab })))
+const SettingsTab = lazy(() => import('./project/SettingsTab').then((m) => ({ default: m.SettingsTab })))
+const AuditTab = lazy(() => import('./project/AuditTab').then((m) => ({ default: m.AuditTab })))
+const UsageTab = lazy(() => import('./project/UsageTab').then((m) => ({ default: m.UsageTab })))
 
 const PRIMARY_TABS = ['overview', 'rooms', 'roster', 'inbox', 'routines', 'connectors'] as const
 const SECONDARY_TABS = ['tickets', 'session', 'members', 'channel', 'repo', 'invites', 'settings', 'audit', 'usage'] as const
 const TAB_KEYS = [...PRIMARY_TABS, ...SECONDARY_TABS] as const
 type TabKey = (typeof TAB_KEYS)[number]
+
+const PRIMARY_TAB_ICONS: Record<(typeof PRIMARY_TABS)[number], IconName> = {
+  overview: 'layers',
+  rooms: 'chat',
+  roster: 'bot',
+  inbox: 'inbox',
+  routines: 'clock',
+  connectors: 'plug',
+}
 
 const TAB_LABELS: Record<TabKey, string> = {
   rooms: '协作房间',
@@ -54,17 +64,23 @@ function MoreMenu({
 }) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
   const isSecondary = (SECONDARY_TABS as readonly string[]).includes(activeTab)
 
   useEffect(() => {
     if (!open) return
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')
+    first?.focus()
     const onMouseDown = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false)
       }
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key === 'Escape') {
+        setOpen(false)
+        containerRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+      }
     }
     document.addEventListener('mousedown', onMouseDown)
     document.addEventListener('keydown', onKeyDown)
@@ -74,12 +90,32 @@ function MoreMenu({
     }
   }, [open])
 
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+    if (buttons.length === 0) return
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      buttons[(idx + 1) % buttons.length]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      buttons[(idx - 1 + buttons.length) % buttons.length]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      buttons[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      buttons[buttons.length - 1]?.focus()
+    }
+  }
+
   return (
     <div ref={containerRef} style={{ position: 'relative', flexShrink: 0 }}>
       <Button
+        type="button"
         size="sm"
         variant="subtle"
-        className={isSecondary ? 'more-btn--active' : undefined}
+        className={`more-btn ${isSecondary ? 'more-btn--active' : ''}`}
         aria-expanded={open}
         aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
@@ -88,7 +124,7 @@ function MoreMenu({
         <Icon name="chevron-down" size={14} />
       </Button>
       {open ? (
-        <div className="more-menu" role="menu">
+        <div ref={menuRef} className="more-menu" role="menu" onKeyDown={onMenuKeyDown}>
           {items.map((key) => (
             <button
               key={key}
@@ -118,7 +154,7 @@ export function ProjectPage() {
   const [statusBusy, setStatusBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
 
-  if (state.loading) {
+  if (state.loading && !state.data) {
     return (
       <div className="full-page-center" style={{ minHeight: 240 }}>
         <Spinner label="正在加载项目…" />
@@ -250,28 +286,38 @@ export function ProjectPage() {
 
       <div className="project-nav">
         <Tabs
-          items={PRIMARY_TABS.map((key) => ({ key, label: TAB_LABELS[key] }))}
+          items={PRIMARY_TABS.map((key) => ({ key, label: TAB_LABELS[key], icon: PRIMARY_TAB_ICONS[key] }))}
           value={activePrimary}
           onChange={setTab}
         />
         <MoreMenu items={visibleSecondary} activeTab={tab} onSelect={setTab} />
       </div>
 
-      {tab === 'rooms' ? <RoomsTab {...tabProps} /> : null}
-      {tab === 'roster' ? <RosterTab {...tabProps} /> : null}
-      {tab === 'inbox' ? <InboxTab {...tabProps} /> : null}
-      {tab === 'routines' ? <RoutinesTab {...tabProps} /> : null}
-      {tab === 'connectors' ? <ConnectorsTab {...tabProps} /> : null}
-      {tab === 'overview' ? <OverviewTab {...tabProps} /> : null}
-      {tab === 'session' ? <MainSessionTab {...tabProps} /> : null}
-      {tab === 'tickets' ? <TicketsTab {...tabProps} /> : null}
-      {tab === 'members' ? <MembersTab {...tabProps} /> : null}
-      {tab === 'channel' ? <ChannelTab {...tabProps} /> : null}
-      {tab === 'repo' ? <RepoTab {...tabProps} /> : null}
-      {tab === 'invites' ? <InvitesTab {...tabProps} /> : null}
-      {tab === 'settings' ? <SettingsTab {...tabProps} /> : null}
-      {tab === 'audit' ? <AuditTab {...tabProps} /> : null}
-      {tab === 'usage' ? <UsageTab {...tabProps} /> : null}
+      <ErrorBoundary resetKey={`${project.id}:${tab}`}>
+        <Suspense
+          fallback={
+            <Card>
+              <Spinner label="正在加载模块…" />
+            </Card>
+          }
+        >
+          {tab === 'rooms' ? <RoomsTab key={project.id} {...tabProps} /> : null}
+          {tab === 'roster' ? <RosterTab key={project.id} {...tabProps} /> : null}
+          {tab === 'inbox' ? <InboxTab key={project.id} {...tabProps} /> : null}
+          {tab === 'routines' ? <RoutinesTab key={project.id} {...tabProps} /> : null}
+          {tab === 'connectors' ? <ConnectorsTab key={project.id} {...tabProps} /> : null}
+          {tab === 'overview' ? <OverviewTab key={project.id} {...tabProps} /> : null}
+          {tab === 'session' ? <MainSessionTab key={project.id} {...tabProps} /> : null}
+          {tab === 'tickets' ? <TicketsTab key={project.id} {...tabProps} /> : null}
+          {tab === 'members' ? <MembersTab key={project.id} {...tabProps} /> : null}
+          {tab === 'channel' ? <ChannelTab key={project.id} {...tabProps} /> : null}
+          {tab === 'repo' ? <RepoTab key={project.id} {...tabProps} /> : null}
+          {tab === 'invites' ? <InvitesTab key={project.id} {...tabProps} /> : null}
+          {tab === 'settings' ? <SettingsTab key={project.id} {...tabProps} /> : null}
+          {tab === 'audit' ? <AuditTab key={project.id} {...tabProps} /> : null}
+          {tab === 'usage' ? <UsageTab key={project.id} {...tabProps} /> : null}
+        </Suspense>
+      </ErrorBoundary>
 
       <p className="small muted" style={{ marginTop: 24 }}>
         项目 ID <code className="mono">{project.id}</code> · 创建于 {new Date(project.createdAt).toLocaleString('zh-CN')} ·{' '}

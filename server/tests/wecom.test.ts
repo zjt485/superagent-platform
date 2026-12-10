@@ -39,26 +39,28 @@ describe('WeCom crypto', () => {
 describe('WeCom adapter', () => {
   it('answers URL verification with the decrypted echostr', async () => {
     const adapter = makeAdapter()
+    const nowTs = String(Math.floor(Date.now() / 1000))
     const echo = encryptWecom(AES_KEY, 'verify-ok', CORP_ID)
-    const signature = wecomSignature({ token: TOKEN, timestamp, nonce, encrypt: echo })
+    const signature = wecomSignature({ token: TOKEN, timestamp: nowTs, nonce, encrypt: echo })
     const result = await adapter.verifyAndParse({
       headers: {},
       rawBody: Buffer.alloc(0),
-      query: { msg_signature: signature, timestamp, nonce, echostr: echo },
+      query: { msg_signature: signature, timestamp: nowTs, nonce, echostr: echo },
     })
     expect(result.challenge).toBe('verify-ok')
   })
 
   it('decrypts an encrypted group message', async () => {
     const adapter = makeAdapter()
-    const inner = `<xml><ToUserName><![CDATA[${CORP_ID}]]></ToUserName><FromUserName><![CDATA[zhangsan]]></FromUserName><CreateTime>1700000000</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[@Superagent 修复构建]]></Content><MsgId>1234567890</MsgId><AgentID>1000002</AgentID><ChatId>oc_group</ChatId></xml>`
+    const nowTs = String(Math.floor(Date.now() / 1000))
+    const inner = `<xml><ToUserName><![CDATA[${CORP_ID}]]></ToUserName><FromUserName><![CDATA[zhangsan]]></FromUserName><CreateTime>${nowTs}</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[@Superagent 修复构建]]></Content><MsgId>1234567890</MsgId><AgentID>1000002</AgentID><ChatId>oc_group</ChatId></xml>`
     const encrypted = encryptWecom(AES_KEY, inner, CORP_ID)
-    const signature = wecomSignature({ token: TOKEN, timestamp, nonce, encrypt: encrypted })
+    const signature = wecomSignature({ token: TOKEN, timestamp: nowTs, nonce, encrypt: encrypted })
     const body = `<xml><ToUserName><![CDATA[${CORP_ID}]]></ToUserName><Encrypt><![CDATA[${encrypted}]]></Encrypt><AgentID>1000002</AgentID></xml>`
     const result = await adapter.verifyAndParse({
       headers: {},
       rawBody: Buffer.from(body),
-      query: { msg_signature: signature, timestamp, nonce },
+      query: { msg_signature: signature, timestamp: nowTs, nonce },
     })
     expect(result.events).toHaveLength(1)
     expect(result.events[0]?.messages[0]).toMatchObject({
@@ -68,6 +70,19 @@ describe('WeCom adapter', () => {
       mentionBot: true,
     })
     expect(result.events[0]?.messages[0]?.text).toBe('修复构建')
+  })
+
+  it('rejects stale WeCom callback timestamps outside the 5-minute window', async () => {
+    const adapter = makeAdapter()
+    const echo = encryptWecom(AES_KEY, 'verify-ok', CORP_ID)
+    const signature = wecomSignature({ token: TOKEN, timestamp, nonce, encrypt: echo })
+    await expect(
+      adapter.verifyAndParse({
+        headers: {},
+        rawBody: Buffer.alloc(0),
+        query: { msg_signature: signature, timestamp, nonce, echostr: echo },
+      }),
+    ).rejects.toThrow(/timestamp/i)
   })
 
   it('builds an OAuth URL and exchanges the code for a user identity', async () => {

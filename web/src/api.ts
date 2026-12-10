@@ -33,14 +33,14 @@ export interface LocalFsInspectResult {
 export interface DesktopSystemStatus {
   desktopMode: boolean
   uptimeSeconds: number
-  port: number
-  pgliteDir: string
-  workspacesDir: string
-  envFile: string
+  port?: number
+  pgliteDir?: string
+  workspacesDir?: string
+  envFile?: string
   llm: {
     runtime: string
     router: string
-    baseUrl: string
+    baseUrl?: string
     model: string
     configured: boolean
   }
@@ -49,8 +49,8 @@ export interface DesktopSystemStatus {
     botName: string
     wsConnected: boolean
     lastConnectedAt: string | null
-    lastError: string | null
-    ownerUserId: string | null
+    lastError?: string | null
+    ownerUserId?: string | null
     appConfigured: boolean
   }
   github: {
@@ -80,6 +80,32 @@ export interface DesktopSettingsView {
   GITHUB_APP_PRIVATE_KEY_PATH: string
   hasGithubToken: boolean
   hasGithubPrivateKey: boolean
+}
+
+export interface WecomQrSession {
+  scode: string
+  authUrl: string
+  qrDataUrl: string
+  pageUrl: string
+}
+
+export interface WecomQrPollResult {
+  status: 'pending' | 'scanned' | 'expired' | 'success'
+  botId?: string
+  wsConnected?: boolean
+}
+
+export interface DiscoveredWecomChat {
+  chatId: string
+  senderExternalId: string
+  lastMessage: string
+  seenAt: string
+}
+
+export interface WecomOrgUser {
+  userId: string
+  name: string
+  departmentIds: number[]
 }
 
 export interface WorkbenchActiveWorker {
@@ -646,7 +672,9 @@ export interface ProjectStreamEvent {
 export function subscribeProjectEvents(
   projectId: string,
   onEvent: (event: ProjectStreamEvent) => void,
+  onStatus?: (status: 'connecting' | 'open' | 'error') => void,
 ): () => void {
+  onStatus?.('connecting')
   const source = new EventSource(`/v1/projects/${encodeURIComponent(projectId)}/events/stream`, { withCredentials: true })
   const types: ProjectStreamEvent['type'][] = [
     'room.message',
@@ -665,10 +693,21 @@ export function subscribeProjectEvents(
       // ignore malformed frames
     }
   }
+  source.onopen = () => {
+    onStatus?.('open')
+  }
+  source.onerror = () => {
+    onStatus?.('error')
+  }
   for (const type of types) {
     source.addEventListener(type, handler as EventListener)
   }
   return () => {
+    source.onopen = null
+    source.onerror = null
+    for (const type of types) {
+      source.removeEventListener(type, handler as EventListener)
+    }
     source.close()
   }
 }
@@ -779,16 +818,42 @@ export class ApiError extends Error {
 
 const CSRF_HEADER = { 'x-superagent-csrf': '1' }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers)
+async function request<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+  const { timeoutMs = 30_000, signal: externalSignal, ...fetchInit } = init
+  const headers = new Headers(fetchInit.headers)
   headers.set('accept', 'application/json')
-  const method = (init.method ?? 'GET').toUpperCase()
-  const body = init.body === undefined && (method === 'POST' || method === 'PATCH' || method === 'PUT') ? '{}' : init.body
+  const method = (fetchInit.method ?? 'GET').toUpperCase()
+  const body = fetchInit.body === undefined && (method === 'POST' || method === 'PATCH' || method === 'PUT') ? '{}' : fetchInit.body
   if (body !== undefined) headers.set('content-type', 'application/json')
   if (!['GET', 'HEAD'].includes(method)) {
     headers.set('x-superagent-csrf', CSRF_HEADER['x-superagent-csrf'])
   }
-  const response = await fetch(path, { credentials: 'include', ...init, ...(body === undefined ? {} : { body }), headers })
+
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort(externalSignal.reason)
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => controller.abort(new DOMException('请求超时', 'TimeoutError')), timeoutMs)
+      : undefined
+
+  let response: Response
+  try {
+    response = await fetch(path, {
+      credentials: 'include',
+      ...fetchInit,
+      ...(body === undefined ? {} : { body }),
+      headers,
+      signal: controller.signal,
+    })
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer)
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+  }
+
   const text = await response.text()
   let payload: unknown = null
   try {
@@ -797,6 +862,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     payload = null
   }
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/v1/auth/') && path !== '/v1/session' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('session:expired'))
+    }
     const error = (payload as { error?: { code?: string; message?: string; details?: unknown } } | null)?.error
     throw new ApiError(response.status, error?.code ?? 'internal', error?.message ?? `请求失败（${response.status}）`, error?.details)
   }
@@ -804,6 +872,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) })
+
+const enc = encodeURIComponent
 
 export const api = {
   session: () => request<SessionInfo>('/v1/session'),
@@ -813,7 +883,7 @@ export const api = {
 
   workbench: {
     summary: () => request<WorkbenchSummary>('/v1/workbench/summary'),
-    projectWorkersStats: (projectId: string) => request<ProjectWorkersStats>(`/v1/projects/${projectId}/workers-stats`),
+    projectWorkersStats: (projectId: string) => request<ProjectWorkersStats>(`/v1/projects/${enc(projectId)}/workers-stats`),
   },
 
   desktop: {
@@ -839,6 +909,17 @@ export const api = {
         method: 'POST',
         ...json(body),
       }),
+    wecomQrStart: () => request<WecomQrSession>('/v1/desktop/wecom/qr/start', { method: 'POST', ...json({}) }),
+    wecomQrPoll: (scode: string) => request<WecomQrPollResult>(`/v1/desktop/wecom/qr/poll?scode=${enc(scode)}`),
+    wecomPendingChats: () => request<{ items: DiscoveredWecomChat[] }>('/v1/desktop/wecom/pending-chats'),
+    wecomBindPendingChat: (body: { chatId: string; projectId: string; name?: string }) =>
+      request<{ ok: boolean; projectId: string; chatId: string }>('/v1/desktop/wecom/pending-chats/bind', {
+        method: 'POST',
+        ...json(body),
+      }),
+    wecomDismissPendingChat: (chatId: string) =>
+      request<{ ok: boolean }>('/v1/desktop/wecom/pending-chats/dismiss', { method: 'POST', ...json({ chatId }) }),
+    wecomContacts: () => request<{ available: boolean; users: WecomOrgUser[]; reason?: string }>('/v1/desktop/wecom/contacts'),
   },
 
   localFs: {
@@ -848,17 +929,17 @@ export const api = {
   projects: {
     list: () => request<{ items: ProjectSummary[] }>('/v1/projects'),
     create: (body: { name: string; description?: string }) => request<{ project: ProjectBundle }>('/v1/projects', { method: 'POST', ...json(body) }),
-    get: (projectId: string) => request<{ project: ProjectBundle }>(`/v1/projects/${projectId}`),
+    get: (projectId: string) => request<{ project: ProjectBundle }>(`/v1/projects/${enc(projectId)}`),
     update: (projectId: string, body: Partial<{ name: string; description: string | null; status: ProjectStatus; policy: Policy; modelConfig: ModelConfig }>) =>
-      request<{ project: ProjectBundle }>(`/v1/projects/${projectId}`, { method: 'PATCH', ...json(body) }),
-    overview: (projectId: string) => request<Overview>(`/v1/projects/${projectId}/overview`),
-    audit: (projectId: string, limit = 100) => request<{ items: AuditEntry[] }>(`/v1/projects/${projectId}/audit?limit=${limit}`),
-    usage: (projectId: string, days = 30) => request<{ series: UsageDay[]; todayTokens: number; policy: Policy }>(`/v1/projects/${projectId}/usage?days=${days}`),
-    mainSession: (projectId: string) => request<MainSessionView>(`/v1/projects/${projectId}/main-session`),
-    createWecomGroup: (projectId: string) =>
-      request<WecomGroupSetup>(`/v1/projects/${projectId}/wecom-group`, { method: 'POST' }),
+      request<{ project: ProjectBundle }>(`/v1/projects/${enc(projectId)}`, { method: 'PATCH', ...json(body) }),
+    overview: (projectId: string) => request<Overview>(`/v1/projects/${enc(projectId)}/overview`),
+    audit: (projectId: string, limit = 100) => request<{ items: AuditEntry[] }>(`/v1/projects/${enc(projectId)}/audit?limit=${limit}`),
+    usage: (projectId: string, days = 30) => request<{ series: UsageDay[]; todayTokens: number; policy: Policy }>(`/v1/projects/${enc(projectId)}/usage?days=${days}`),
+    mainSession: (projectId: string) => request<MainSessionView>(`/v1/projects/${enc(projectId)}/main-session`),
+    createWecomGroup: (projectId: string, body?: { ownerUserId?: string; memberUserIds?: string[] }) =>
+      request<WecomGroupSetup>(`/v1/projects/${enc(projectId)}/wecom-group`, { method: 'POST', ...json(body ?? {}) }),
     joinLink: (projectId: string) =>
-      request<{ channel: Channel | null; join: ProjectJoinLink | null; reason?: string }>(`/v1/projects/${projectId}/join-link`),
+      request<{ channel: Channel | null; join: ProjectJoinLink | null; reason?: string }>(`/v1/projects/${enc(projectId)}/join-link`),
   },
 
   tickets: {
@@ -868,38 +949,38 @@ export const api = {
       if (params.q) query.set('q', params.q)
       query.set('limit', String(params.limit ?? 30))
       query.set('offset', String(params.offset ?? 0))
-      return request<{ items: Ticket[]; total: number; limit: number; offset: number }>(`/v1/projects/${projectId}/tickets?${query.toString()}`)
+      return request<{ items: Ticket[]; total: number; limit: number; offset: number }>(`/v1/projects/${enc(projectId)}/tickets?${query.toString()}`)
     },
     create: (projectId: string, body: { title?: string; body: string; priority?: string }) =>
-      request<{ ticket: Ticket; warning?: string }>(`/v1/projects/${projectId}/tickets`, { method: 'POST', ...json(body) }),
-    detail: (projectId: string, ticketId: string) => request<TicketDetail>(`/v1/projects/${projectId}/tickets/${ticketId}`),
+      request<{ ticket: Ticket; warning?: string }>(`/v1/projects/${enc(projectId)}/tickets`, { method: 'POST', ...json(body) }),
+    detail: (projectId: string, ticketId: string) => request<TicketDetail>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}`),
     approve: (projectId: string, ticketId: string, comment?: string) =>
-      request<{ run: Run; ticket: Ticket }>(`/v1/projects/${projectId}/tickets/${ticketId}/approve`, { method: 'POST', ...json({ comment }) }),
+      request<{ run: Run; ticket: Ticket }>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}/approve`, { method: 'POST', ...json({ comment }) }),
     cancel: (projectId: string, ticketId: string) =>
-      request<{ ticket: Ticket }>(`/v1/projects/${projectId}/tickets/${ticketId}/cancel`, { method: 'POST' }),
+      request<{ ticket: Ticket }>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}/cancel`, { method: 'POST' }),
     retry: (projectId: string, ticketId: string) =>
-      request<{ run: Run; ticket: Ticket }>(`/v1/projects/${projectId}/tickets/${ticketId}/retry`, { method: 'POST' }),
+      request<{ run: Run; ticket: Ticket }>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}/retry`, { method: 'POST' }),
     diff: (projectId: string, ticketId: string) =>
-      request<TicketDiffResult>(`/v1/projects/${projectId}/tickets/${ticketId}/diff`),
+      request<TicketDiffResult>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}/diff`),
     merge: (projectId: string, ticketId: string, mergeMethod?: 'merge' | 'squash' | 'rebase') =>
-      request<MergeTicketResult>(`/v1/projects/${projectId}/tickets/${ticketId}/merge`, {
+      request<MergeTicketResult>(`/v1/projects/${enc(projectId)}/tickets/${enc(ticketId)}/merge`, {
         method: 'POST',
         ...json(mergeMethod ? { mergeMethod } : {}),
       }),
   },
 
   runs: {
-    get: (runId: string) => request<{ run: Run; events: RunEvent[] }>(`/v1/runs/${runId}`),
+    get: (runId: string) => request<{ run: Run; events: RunEvent[] }>(`/v1/runs/${enc(runId)}`),
   },
 
   members: {
-    list: (projectId: string) => request<{ items: Member[] }>(`/v1/projects/${projectId}/members`),
+    list: (projectId: string) => request<{ items: Member[] }>(`/v1/projects/${enc(projectId)}/members`),
     add: (projectId: string, body: { userId: string; role: string }) =>
-      request<{ items: Member[] }>(`/v1/projects/${projectId}/members`, { method: 'POST', ...json(body) }),
+      request<{ items: Member[] }>(`/v1/projects/${enc(projectId)}/members`, { method: 'POST', ...json(body) }),
     updateRole: (projectId: string, userId: string, role: string) =>
-      request<{ items: Member[] }>(`/v1/projects/${projectId}/members/${userId}`, { method: 'PATCH', ...json({ role }) }),
+      request<{ items: Member[] }>(`/v1/projects/${enc(projectId)}/members/${enc(userId)}`, { method: 'PATCH', ...json({ role }) }),
     remove: (projectId: string, userId: string) =>
-      request<null>(`/v1/projects/${projectId}/members/${userId}`, { method: 'DELETE' }),
+      request<null>(`/v1/projects/${enc(projectId)}/members/${enc(userId)}`, { method: 'DELETE' }),
   },
 
   users: {
@@ -907,26 +988,26 @@ export const api = {
   },
 
   channels: {
-    list: (projectId: string) => request<{ items: Channel[] }>(`/v1/projects/${projectId}/channels`),
+    list: (projectId: string) => request<{ items: Channel[] }>(`/v1/projects/${enc(projectId)}/channels`),
     bind: (projectId: string, body: { provider: ChannelProvider; externalChatId: string; name?: string; config?: Record<string, unknown> }) =>
-      request<{ channel: Channel }>(`/v1/projects/${projectId}/channels`, { method: 'POST', ...json(body) }),
+      request<{ channel: Channel }>(`/v1/projects/${enc(projectId)}/channels`, { method: 'POST', ...json(body) }),
     unbind: (projectId: string, channelId: string) =>
-      request<null>(`/v1/projects/${projectId}/channels/${channelId}`, { method: 'DELETE' }),
+      request<null>(`/v1/projects/${enc(projectId)}/channels/${enc(channelId)}`, { method: 'DELETE' }),
   },
 
   repo: {
     get: (projectId: string) =>
       request<{ repo: ProjectBundle['repo']; installations: { installationId: string; accountLogin: string | null; createdAt: string }[]; mode: 'app' | 'pat' | 'mock' }>(
-        `/v1/projects/${projectId}/repo`,
+        `/v1/projects/${enc(projectId)}/repo`,
       ),
     bind: (projectId: string, body: { installationId: string; owner: string; name: string; defaultBranch?: string }) =>
-      request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${projectId}/repo`, { method: 'POST', ...json(body) }),
+      request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${enc(projectId)}/repo`, { method: 'POST', ...json(body) }),
     bindLocal: (projectId: string, body: { path: string; defaultBranch?: string; initGitIfMissing?: boolean }) =>
-      request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${projectId}/local-repo`, { method: 'POST', ...json(body) }),
-    unbind: (projectId: string) => request<null>(`/v1/projects/${projectId}/repo`, { method: 'DELETE' }),
+      request<{ repo: ProjectBundle['repo'] }>(`/v1/projects/${enc(projectId)}/local-repo`, { method: 'POST', ...json(body) }),
+    unbind: (projectId: string) => request<null>(`/v1/projects/${enc(projectId)}/repo`, { method: 'DELETE' }),
     candidates: (projectId: string, installationId?: string) =>
       request<{ items: RepoCandidate[]; mode: 'app' | 'pat' | 'mock' }>(
-        `/v1/projects/${projectId}/repo/candidates${installationId ? `?installationId=${encodeURIComponent(installationId)}` : ''}`,
+        `/v1/projects/${enc(projectId)}/repo/candidates${installationId ? `?installationId=${encodeURIComponent(installationId)}` : ''}`,
       ),
     installUrl: (projectId: string) => `/v1/github/install/start?projectId=${encodeURIComponent(projectId)}`,
   },
@@ -941,11 +1022,11 @@ export const api = {
   },
 
   invites: {
-    list: (projectId: string) => request<{ items: Invite[] }>(`/v1/projects/${projectId}/invites`),
+    list: (projectId: string) => request<{ items: Invite[] }>(`/v1/projects/${enc(projectId)}/invites`),
     create: (projectId: string, body: { role?: string; maxUses?: number; expiresInHours?: number }) =>
-      request<{ invite: Invite; token: string }>(`/v1/projects/${projectId}/invites`, { method: 'POST', ...json(body) }),
+      request<{ invite: Invite; token: string }>(`/v1/projects/${enc(projectId)}/invites`, { method: 'POST', ...json(body) }),
     revoke: (projectId: string, inviteId: string) =>
-      request<null>(`/v1/projects/${projectId}/invites/${inviteId}`, { method: 'DELETE' }),
+      request<null>(`/v1/projects/${enc(projectId)}/invites/${enc(inviteId)}`, { method: 'DELETE' }),
     preview: (token: string) => request<{ invite: InvitePreview }>(`/v1/invites/${encodeURIComponent(token)}`),
     accept: (token: string) =>
       request<{ project: ProjectBundle; role: MemberRole; alreadyMember: boolean; group: GroupJoinOutcome }>(
@@ -955,27 +1036,27 @@ export const api = {
   },
 
   bots: {
-    list: (projectId: string) => request<{ items: Bot[] }>(`/v1/projects/${projectId}/bots`),
+    list: (projectId: string) => request<{ items: Bot[] }>(`/v1/projects/${enc(projectId)}/bots`),
     create: (projectId: string, body: Partial<Bot> & { name: string; roleTitle: string }) =>
-      request<{ bot: Bot }>(`/v1/projects/${projectId}/bots`, { method: 'POST', ...json(body) }),
+      request<{ bot: Bot }>(`/v1/projects/${enc(projectId)}/bots`, { method: 'POST', ...json(body) }),
     installRdTemplates: (projectId: string) =>
-      request<{ created: Bot[]; items: Bot[] }>(`/v1/projects/${projectId}/bots/templates/rd`, { method: 'POST', ...json({}) }),
+      request<{ created: Bot[]; items: Bot[] }>(`/v1/projects/${enc(projectId)}/bots/templates/rd`, { method: 'POST', ...json({}) }),
     update: (projectId: string, botId: string, body: Partial<Bot>) =>
-      request<{ bot: Bot }>(`/v1/projects/${projectId}/bots/${botId}`, { method: 'PATCH', ...json(body) }),
+      request<{ bot: Bot }>(`/v1/projects/${enc(projectId)}/bots/${enc(botId)}`, { method: 'PATCH', ...json(body) }),
     archive: (projectId: string, botId: string) =>
-      request<{ bot: Bot }>(`/v1/projects/${projectId}/bots/${botId}`, { method: 'DELETE' }),
+      request<{ bot: Bot }>(`/v1/projects/${enc(projectId)}/bots/${enc(botId)}`, { method: 'DELETE' }),
   },
 
   rooms: {
-    list: (projectId: string) => request<{ items: Room[] }>(`/v1/projects/${projectId}/rooms`),
+    list: (projectId: string) => request<{ items: Room[] }>(`/v1/projects/${enc(projectId)}/rooms`),
     create: (projectId: string, body: { kind?: Room['kind']; name?: string; topic?: string; botIds?: string[]; defaultBotId?: string; maxHandoffHops?: number }) =>
-      request<{ room: Room }>(`/v1/projects/${projectId}/rooms`, { method: 'POST', ...json(body) }),
+      request<{ room: Room }>(`/v1/projects/${enc(projectId)}/rooms`, { method: 'POST', ...json(body) }),
     update: (projectId: string, roomId: string, body: { name?: string; topic?: string; maxHandoffHops?: number; botIds?: string[]; status?: 'active' | 'archived' }) =>
-      request<{ room: Room }>(`/v1/projects/${projectId}/rooms/${roomId}`, { method: 'PATCH', ...json(body) }),
+      request<{ room: Room }>(`/v1/projects/${enc(projectId)}/rooms/${enc(roomId)}`, { method: 'PATCH', ...json(body) }),
     messages: (projectId: string, roomId: string, limit = 100) =>
-      request<{ items: RoomMessage[] }>(`/v1/projects/${projectId}/rooms/${roomId}/messages?limit=${limit}`),
+      request<{ items: RoomMessage[] }>(`/v1/projects/${enc(projectId)}/rooms/${enc(roomId)}/messages?limit=${limit}`),
     postMessage: (projectId: string, roomId: string, body: { content: string; threadKey?: string; targetBotSlug?: string }) =>
-      request<{ message: RoomMessage; triggerId?: string; commandReply?: string }>(`/v1/projects/${projectId}/rooms/${roomId}/messages`, {
+      request<{ message: RoomMessage; triggerId?: string; commandReply?: string }>(`/v1/projects/${enc(projectId)}/rooms/${enc(roomId)}/messages`, {
         method: 'POST',
         ...json(body),
       }),
@@ -984,7 +1065,7 @@ export const api = {
   approvals: {
     list: (projectId: string, status?: ActionApproval['status']) =>
       request<{ items: ActionApproval[] }>(
-        `/v1/projects/${projectId}/approvals${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+        `/v1/projects/${enc(projectId)}/approvals${status ? `?status=${encodeURIComponent(status)}` : ''}`,
       ),
     decide: (
       projectId: string,
@@ -992,13 +1073,13 @@ export const api = {
       body: { decision: 'approved' | 'rejected' | 'revision_requested'; comment?: string },
     ) =>
       request<{ approval: ActionApproval; resumeTurnId: string }>(
-        `/v1/projects/${projectId}/approvals/${approvalId}/decide`,
+        `/v1/projects/${enc(projectId)}/approvals/${enc(approvalId)}/decide`,
         { method: 'POST', ...json(body) },
       ),
   },
 
   mcp: {
-    list: (projectId: string) => request<{ items: McpServer[] }>(`/v1/projects/${projectId}/mcp-servers`),
+    list: (projectId: string) => request<{ items: McpServer[] }>(`/v1/projects/${enc(projectId)}/mcp-servers`),
     create: (
       projectId: string,
       body: {
@@ -1010,16 +1091,16 @@ export const api = {
         enabled?: boolean
         defaultToolPolicy?: McpServer['defaultToolPolicy']
       },
-    ) => request<{ server: McpServer }>(`/v1/projects/${projectId}/mcp-servers`, { method: 'POST', ...json(body) }),
+    ) => request<{ server: McpServer }>(`/v1/projects/${enc(projectId)}/mcp-servers`, { method: 'POST', ...json(body) }),
     update: (
       projectId: string,
       serverId: string,
       body: Partial<Pick<McpServer, 'name' | 'transport' | 'endpointOrCmd' | 'args' | 'envRefs' | 'enabled' | 'defaultToolPolicy'>>,
-    ) => request<{ server: McpServer }>(`/v1/projects/${projectId}/mcp-servers/${serverId}`, { method: 'PATCH', ...json(body) }),
+    ) => request<{ server: McpServer }>(`/v1/projects/${enc(projectId)}/mcp-servers/${enc(serverId)}`, { method: 'PATCH', ...json(body) }),
     remove: (projectId: string, serverId: string) =>
-      request<null>(`/v1/projects/${projectId}/mcp-servers/${serverId}`, { method: 'DELETE' }),
+      request<null>(`/v1/projects/${enc(projectId)}/mcp-servers/${enc(serverId)}`, { method: 'DELETE' }),
     discover: (projectId: string, serverId: string) =>
-      request<{ server: McpServer; tools: McpToolDescriptor[] }>(`/v1/projects/${projectId}/mcp-servers/${serverId}/discover`, {
+      request<{ server: McpServer; tools: McpToolDescriptor[] }>(`/v1/projects/${enc(projectId)}/mcp-servers/${enc(serverId)}/discover`, {
         method: 'POST',
         ...json({}),
       }),
@@ -1027,13 +1108,13 @@ export const api = {
 
   artifacts: {
     list: (projectId: string, limit = 30) =>
-      request<{ items: ArtifactItem[] }>(`/v1/projects/${projectId}/artifacts?limit=${limit}`),
+      request<{ items: ArtifactItem[] }>(`/v1/projects/${enc(projectId)}/artifacts?limit=${limit}`),
     url: (projectId: string, artifactId: string) =>
-      `/v1/projects/${projectId}/artifacts/${artifactId}`,
+      `/v1/projects/${enc(projectId)}/artifacts/${enc(artifactId)}`,
   },
 
   routines: {
-    list: (projectId: string) => request<{ items: Routine[] }>(`/v1/projects/${projectId}/routines`),
+    list: (projectId: string) => request<{ items: Routine[] }>(`/v1/projects/${enc(projectId)}/routines`),
     create: (
       projectId: string,
       body: {
@@ -1050,13 +1131,13 @@ export const api = {
         notifyOnQuiet?: boolean
         maxBudgetUsd?: number
       },
-    ) => request<{ routine: Routine }>(`/v1/projects/${projectId}/routines`, { method: 'POST', ...json(body) }),
+    ) => request<{ routine: Routine }>(`/v1/projects/${enc(projectId)}/routines`, { method: 'POST', ...json(body) }),
     update: (projectId: string, routineId: string, body: Partial<Routine>) =>
-      request<{ routine: Routine }>(`/v1/projects/${projectId}/routines/${routineId}`, { method: 'PATCH', ...json(body) }),
+      request<{ routine: Routine }>(`/v1/projects/${enc(projectId)}/routines/${enc(routineId)}`, { method: 'PATCH', ...json(body) }),
     remove: (projectId: string, routineId: string) =>
-      request<null>(`/v1/projects/${projectId}/routines/${routineId}`, { method: 'DELETE' }),
+      request<null>(`/v1/projects/${enc(projectId)}/routines/${enc(routineId)}`, { method: 'DELETE' }),
     runNow: (projectId: string, routineId: string) =>
-      request<{ triggerId: string; routine: Routine }>(`/v1/projects/${projectId}/routines/${routineId}/run`, {
+      request<{ triggerId: string; routine: Routine }>(`/v1/projects/${enc(projectId)}/routines/${enc(routineId)}/run`, {
         method: 'POST',
         ...json({}),
       }),

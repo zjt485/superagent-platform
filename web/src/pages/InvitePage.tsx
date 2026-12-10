@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, ApiError, type GroupJoinOutcome } from '../api'
 import { useSession } from '../session'
 import { Avatar, Badge, Button, ErrorNotice, ErrorState, Spinner, useToast } from '../components'
-import { PROVIDER_LABELS, ROLE_LABELS, formatDate } from '../format'
+import { PROVIDER_LABELS, ROLE_LABELS, formatDate, safeUrl } from '../format'
 
 const REASONS: Record<string, string> = {
   not_found: '邀请不存在或链接不完整。',
@@ -28,6 +28,7 @@ export function InvitePage() {
   const load = () => {
     if (!token) return
     setLoading(true)
+    setError(null)
     api.invites
       .preview(token)
       .then((result) => setPreview(result.invite))
@@ -122,7 +123,7 @@ export function InvitePage() {
                 <dt>项目群入口</dt>
                 <dd>
                   {preview.group
-                    ? `${PROVIDER_LABELS[preview.group.provider] ?? preview.group.provider} · ${preview.group.name ?? preview.group.chatId}（加入后可扫码/点链接入群）`
+                    ? `${PROVIDER_LABELS[preview.group.provider] ?? preview.group.provider} · ${preview.group.name ?? '项目群'}（加入后可扫码/点链接入群）`
                     : preview.chatProvider
                       ? '已绑定 IM 群，加入后可在控制台查看'
                       : '项目尚未绑定群'}
@@ -138,9 +139,12 @@ export function InvitePage() {
                   </div>
                   {joinOutcome.group ? (
                     <div className="qr-panel" style={{ padding: 12 }}>
-                      {!joinOutcome.joined && joinOutcome.group.qrDataUrl ? (
-                        <img src={joinOutcome.group.qrDataUrl} alt="项目群二维码" style={{ width: 148, height: 148 }} />
-                      ) : null}
+                      {(() => {
+                        const safeQr = safeUrl(joinOutcome.group.qrDataUrl, true)
+                        return !joinOutcome.joined && safeQr ? (
+                          <img src={safeQr} alt="项目群二维码" style={{ width: 148, height: 148 }} />
+                        ) : null
+                      })()}
                       <div className="qr-panel__meta">
                         <strong style={{ fontSize: 13 }}>
                           {PROVIDER_LABELS[joinOutcome.group.provider] ?? joinOutcome.group.provider} · {joinOutcome.group.name ?? '项目群'}
@@ -157,11 +161,14 @@ export function InvitePage() {
                             自动拉群未成功：{joinOutcome.error}
                           </span>
                         ) : null}
-                        {joinOutcome.group.joinUrl ? (
-                          <a className="btn btn--sm btn--primary" href={joinOutcome.group.joinUrl} target="_blank" rel="noreferrer">
-                            打开项目群 ↗
-                          </a>
-                        ) : null}
+                        {(() => {
+                          const safeJoin = safeUrl(joinOutcome.group.joinUrl)
+                          return safeJoin ? (
+                            <a className="btn btn--sm btn--primary" href={safeJoin} target="_blank" rel="noopener noreferrer">
+                              打开项目群 ↗
+                            </a>
+                          ) : null
+                        })()}
                       </div>
                     </div>
                   ) : null}

@@ -104,4 +104,29 @@ describe('project mirror and ticket worktree', () => {
     expect(log).toContain('init')
     expect((await git(worktree, ['rev-list', '--count', 'origin/main..HEAD'])).trim()).toBe('1')
   })
+
+  it('picks up new origin/main commits even when baseRef is HEAD on subsequent tickets', async () => {
+    const origin = await makeOrigin()
+    const root = await mkdtemp(join(tmpdir(), 'sa-mirror-'))
+    roots.push(root)
+    const mirror = join(root, 'project.git')
+
+    await ensureMirror({ remoteUrl: origin, mirrorDir: mirror })
+
+    await mkdir(join(origin, 'docs'), { recursive: true })
+    await writeFile(join(origin, 'docs', 'RESEARCH.md'), '# Research\n', 'utf8')
+    await git(origin, ['add', '-A'])
+    await git(origin, ['commit', '-qm', 'merge research'])
+
+    await ensureMirror({ remoteUrl: origin, mirrorDir: mirror })
+    const freshWorktree = join(root, 'fresh-ticket')
+    await createTicketWorktree({
+      mirrorDir: mirror,
+      worktreeDir: freshWorktree,
+      branch: 'agent/t-fresh',
+      baseRef: 'HEAD',
+    })
+
+    expect(await readFile(join(freshWorktree, 'docs', 'RESEARCH.md'), 'utf8')).toBe('# Research\n')
+  })
 })

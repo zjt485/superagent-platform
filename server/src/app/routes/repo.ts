@@ -1,19 +1,53 @@
 import { execFile } from 'node:child_process'
-import { stat } from 'node:fs/promises'
-import { basename, isAbsolute, resolve } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { basename, isAbsolute, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
 import { parseBody, queryOf, requireUser, uuidParam } from '../../http/helpers.js'
 import { requireProjectAccess } from '../../services/access.js'
 import { bindRepo, listInstallations, recordInstallation, unbindRepo } from '../../services/projects.js'
-import { repos } from '../../db/schema.js'
+import { projectInstallations, repos } from '../../db/schema.js'
 import { signValue, verifyValue } from '../../security/tokens.js'
-import { AppError, badRequest, conflict } from '../../errors.js'
+import { AppError, badRequest, conflict, forbidden } from '../../errors.js'
 
 const run = promisify(execFile)
+const BRANCH_NAME_RE = /^[a-zA-Z0-9._/-]+$/
+
+function isValidBranchName(branch: string): boolean {
+  return BRANCH_NAME_RE.test(branch) && !branch.startsWith('-') && !branch.includes('..')
+}
+
+function redactRemoteCredentials(remoteUrl: string): string {
+  return remoteUrl.replace(/^(https?:\/\/)[^/@\s]+@/i, '$1***@')
+}
+
+async function assertLocalRepoAllowed(ctx: AppContext, resolvedPath: string): Promise<void> {
+  const rootsRaw = ctx.config.LOCAL_REPO_ALLOWED_ROOTS
+  const allowedRoots = (rootsRaw ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => resolve(entry))
+
+  if (ctx.config.NODE_ENV === 'production' && !ctx.config.DESKTOP_MODE && allowedRoots.length === 0) {
+    throw forbidden('生产环境未配置 LOCAL_REPO_ALLOWED_ROOTS，禁止访问本地文件系统')
+  }
+  if (allowedRoots.length === 0) return
+
+  const canonical = await realpath(resolvedPath).catch(() => resolvedPath)
+  const allowed = await Promise.all(
+    allowedRoots.map(async (root) => {
+      const canonicalRoot = await realpath(root).catch(() => root)
+      return canonical === canonicalRoot || canonical.startsWith(`${canonicalRoot}${sep}`)
+    }),
+  )
+  if (!allowed.some(Boolean)) {
+    throw forbidden('本地仓库路径不在允许的根目录范围内')
+  }
+}
 
 /** Parse `owner/repo` from HTTPS or SSH GitHub remote URLs. */
 export function parseGithubFullName(remoteUrl: string): string | null {
@@ -63,7 +97,16 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
   app.post('/v1/projects/:id/repo', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
+    await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'owner')
     const body = parseBody(bindRepoSchema, request)
+    if (ctx.github.mode === 'app') {
+      const [inst] = await ctx.db
+        .select({ id: projectInstallations.id })
+        .from(projectInstallations)
+        .where(and(eq(projectInstallations.projectId, projectId), eq(projectInstallations.installationId, body.installationId)))
+        .limit(1)
+      if (!inst) throw forbidden('该 GitHub App installation 不属于当前项目')
+    }
     if (ctx.github.mode === 'app' || ctx.github.mode === 'pat') {
       const info = await ctx.github.repoInfo(body.installationId, body.owner, body.name)
       await bindRepo(ctx, projectId, user, {
@@ -88,10 +131,14 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
 
   /** Inspect a local directory for Electron/Web local project binding. */
   app.post('/v1/local-fs/inspect', async (request) => {
-    requireUser(request)
+    const user = requireUser(request)
+    if (ctx.config.NODE_ENV === 'production' && !user.isAdmin && !ctx.config.DESKTOP_MODE) {
+      throw forbidden('生产环境仅管理员可执行本地目录检查')
+    }
     const body = parseBody(inspectLocalSchema, request)
     if (!isAbsolute(body.path)) throw badRequest('本地仓库路径必须是绝对路径')
     const resolvedPath = resolve(body.path)
+    await assertLocalRepoAllowed(ctx, resolvedPath)
     const info = await stat(resolvedPath).catch(() => null)
     if (info === null || !info.isDirectory()) {
       return {
@@ -130,7 +177,8 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
       run('git', ['-C', resolvedPath, 'status', '--porcelain'], { windowsHide: true }).catch(() => ({ stdout: '' })),
     ])
     const branch = branchRes.stdout.trim() || 'main'
-    const remoteUrl = remoteRes.stdout.trim() || null
+    const rawRemoteUrl = remoteRes.stdout.trim() || null
+    const remoteUrl = rawRemoteUrl ? redactRemoteCredentials(rawRemoteUrl) : null
     const dirtyCount = statusRes.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0).length
     return {
       exists: true,
@@ -150,9 +198,14 @@ export function registerRepoRoutes(app: FastifyInstance, ctx: AppContext): void 
   app.post('/v1/projects/:id/local-repo', async (request) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
+    await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'owner')
     const body = parseBody(localRepoSchema, request)
+    if (body.defaultBranch && !isValidBranchName(body.defaultBranch)) {
+      throw badRequest('默认分支名称不合法')
+    }
     if (!isAbsolute(body.path)) throw badRequest('本地仓库路径必须是绝对路径')
     const resolvedPath = resolve(body.path)
+    await assertLocalRepoAllowed(ctx, resolvedPath)
     const info = await stat(resolvedPath).catch(() => null)
     if (info === null || !info.isDirectory()) throw badRequest('本地仓库目录不存在')
     let isGit = await run('git', ['-C', resolvedPath, 'rev-parse', '--is-inside-work-tree'], { windowsHide: true })

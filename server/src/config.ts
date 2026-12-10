@@ -47,6 +47,7 @@ export const configSchema = z
     // Persistence. With no DATABASE_URL the process uses an embedded PGlite
     // database on disk (development and demos); production points at Postgres.
     DATABASE_URL: optionalText,
+    DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
     PGLITE_DIR: text('./data/pglite'),
     MIGRATE_ON_START: boolean(true),
 
@@ -109,6 +110,8 @@ export const configSchema = z
 
     // Execution.
     WORKSPACES_DIR: text('./data/workspaces'),
+    LOCAL_REPO_ALLOWED_ROOTS: optionalText,
+    MCP_STDIO_ALLOWED_COMMANDS: optionalText,
     SANDBOX_IMAGE: text('superagent-bot-sandbox:latest'),
     KEEP_WORKSPACES: boolean(false),
     AGENT_RUNTIME: z.enum(['fake', 'command', 'openai']).default('fake'),
@@ -120,8 +123,8 @@ export const configSchema = z
     LLM_API_KEY: optionalText,
     LLM_MODEL: text('deepseek-chat'),
     LLM_TEMPERATURE: decimal(0.2, 0),
-    LLM_MAX_OUTPUT_TOKENS: integer(4096, 256),
-    LLM_MAX_STEPS: integer(20, 1),
+    LLM_MAX_OUTPUT_TOKENS: integer(16384, 256),
+    LLM_MAX_STEPS: integer(40, 1),
     LLM_INPUT_COST_PER_1M: decimal(0, 0),
     LLM_OUTPUT_COST_PER_1M: decimal(0, 0),
     GIT_AUTHOR_NAME: text('Superagent'),
@@ -140,8 +143,25 @@ export const configSchema = z
   })
   .superRefine((value, ctx) => {
     if (value.NODE_ENV !== 'production') return
-    if (value.SESSION_SECRET.length < 32) {
-      ctx.addIssue({ code: 'custom', path: ['SESSION_SECRET'], message: 'SESSION_SECRET must be at least 32 characters in production' })
+    if (value.SESSION_SECRET === 'development-only-session-secret-change-me' || value.SESSION_SECRET.length < 32) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SESSION_SECRET'],
+        message: 'SESSION_SECRET must be changed from the development default and be at least 32 characters in production',
+      })
+    }
+    if (value.INTERNAL_TOKEN === 'development-only-internal-token' || value.INTERNAL_TOKEN.length < 32) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['INTERNAL_TOKEN'],
+        message: 'INTERNAL_TOKEN must be changed from the development default and be at least 32 characters in production',
+      })
+    }
+    if (value.DESKTOP_MODE) {
+      ctx.addIssue({ code: 'custom', path: ['DESKTOP_MODE'], message: 'DESKTOP_MODE cannot be enabled in production' })
+    }
+    if (!value.DATABASE_URL) {
+      ctx.addIssue({ code: 'custom', path: ['DATABASE_URL'], message: 'DATABASE_URL is required in production' })
     }
     if (value.AUTH_DEV_LOGIN) {
       ctx.addIssue({ code: 'custom', path: ['AUTH_DEV_LOGIN'], message: 'AUTH_DEV_LOGIN must be disabled in production' })

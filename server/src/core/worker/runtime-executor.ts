@@ -51,13 +51,15 @@ export function reportFromRuntime(output: unknown, tokens: number, cost: number)
       ? (rawApproval as unknown as ApprovalRequestPayload)
       : undefined
 
+  const attentionText =
+    stringOrUndefined(record.attentionQuestion) ??
+    (isRecord(record.attention) ? stringOrUndefined(record.attention.question) : stringOrUndefined(record.attention))
+
   return {
     status,
     summary,
     ...(stringOrUndefined(record.plan) === undefined ? {} : { plan: stringOrUndefined(record.plan) }),
-    ...(stringOrUndefined(record.attentionQuestion) === undefined && stringOrUndefined(record.attention) === undefined
-      ? {}
-      : { attentionQuestion: stringOrUndefined(record.attentionQuestion) ?? stringOrUndefined(record.attention) }),
+    ...(attentionText === undefined ? {} : { attentionQuestion: attentionText }),
     ...(stringOrUndefined(record.branch) === undefined ? {} : { branch: stringOrUndefined(record.branch) }),
     ...(stringOrUndefined(record.prUrl) === undefined ? {} : { prUrl: stringOrUndefined(record.prUrl) }),
     ...(changedFiles === undefined ? {} : { changedFiles }),

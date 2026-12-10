@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, ApiError, type GroupJoinOutcome, type JoinPreview } from '../api'
 import { useSession } from '../session'
@@ -19,14 +19,25 @@ export function WecomJoinPage() {
   const [result, setResult] = useState<AcceptResult | null>(null)
   const attempted = useRef(false)
 
-  useEffect(() => {
+  const [attemptTick, setAttemptTick] = useState(0)
+
+  const loadPreview = useCallback(() => {
     if (!token) return
+    setLoading(true)
+    setError(null)
     api.wecomJoin
       .preview(token)
-      .then(setPreview)
+      .then((next) => {
+        setPreview(next)
+        setError(null)
+      })
       .catch((cause) => setError(cause instanceof ApiError ? cause.message : '二维码校验失败'))
       .finally(() => setLoading(false))
   }, [token])
+
+  useEffect(() => {
+    loadPreview()
+  }, [loadPreview, attemptTick])
 
   useEffect(() => {
     if (!token || !user || !preview?.valid || attempted.current) return
@@ -56,7 +67,14 @@ export function WecomJoinPage() {
     return (
       <div className="invite-page">
         <div className="invite-card">
-          <ErrorState message={error} />
+          <ErrorState
+            message={error}
+            onRetry={() => {
+              attempted.current = false
+              setError(null)
+              setAttemptTick((t) => t + 1)
+            }}
+          />
           <div className="form-actions">
             <Link className="btn btn--ghost" to="/">
               返回首页
@@ -146,6 +164,7 @@ export function WecomJoinPage() {
               onClick={async () => {
                 if (!token) return
                 setAccepting(true)
+                setError(null)
                 try {
                   setResult(await api.wecomJoin.accept(token))
                 } catch (cause) {

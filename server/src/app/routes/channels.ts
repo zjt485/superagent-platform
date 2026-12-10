@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { AppContext } from '../context.js'
-import { parseBody, pathParam, requireUser, uuidParam } from '../../http/helpers.js'
+import { parseBody, requireUser, uuidParam } from '../../http/helpers.js'
 import { requireProjectAccess } from '../../services/access.js'
 import { bindChannel, unbindChannel } from '../../services/projects.js'
 import { and, desc, eq } from 'drizzle-orm'
@@ -43,7 +43,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: AppContext): vo
   app.delete('/v1/projects/:id/channels/:channelId', async (request, reply) => {
     const user = requireUser(request)
     const projectId = uuidParam(request)
-    await unbindChannel(ctx, projectId, pathParam(request, 'channelId'), user)
+    await unbindChannel(ctx, projectId, uuidParam(request, 'channelId'), user)
     reply.code(204)
     return null
   })

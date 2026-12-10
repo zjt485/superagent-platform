@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { mkdirSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import path from 'node:path'
 import { and, eq } from 'drizzle-orm'
@@ -10,6 +11,7 @@ import { githubMode, hasWecom, hasWecomBot } from '../config.js'
 import { identities, projectMembers, projects, users } from '../db/schema.js'
 import { newId } from '../domain/ids.js'
 import { resolveEnvFilePath } from '../env.js'
+import { assertSafeHttpUrl } from '../security/net.js'
 import { loginWithIdentity } from './auth.js'
 
 export interface DesktopSystemStatus {
@@ -52,10 +54,8 @@ export function resolveWritableEnvPath(): string {
   return local
 }
 
-function parseEnvFile(filePath: string): Map<string, string> {
+function parseEnvText(raw: string): Map<string, string> {
   const map = new Map<string, string>()
-  if (!existsSync(filePath)) return map
-  const raw = readFileSync(filePath, 'utf8')
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
@@ -69,6 +69,16 @@ function parseEnvFile(filePath: string): Map<string, string> {
     map.set(key, val)
   }
   return map
+}
+
+function parseEnvFile(filePath: string): Map<string, string> {
+  if (!existsSync(filePath)) return new Map()
+  return parseEnvText(readFileSync(filePath, 'utf8'))
+}
+
+async function parseEnvFileAsync(filePath: string): Promise<Map<string, string>> {
+  const raw = await readFile(filePath, 'utf8').catch(() => null)
+  return raw === null ? new Map() : parseEnvText(raw)
 }
 
 function serializeEnvValue(val: string): string {
@@ -192,14 +202,18 @@ export interface UpdateDesktopSettingsInput {
 
 const SECRET_FIELDS = new Set(['LLM_API_KEY', 'WECOM_BOT_SECRET', 'WECOM_SECRET', 'GITHUB_TOKEN'])
 
-export function updateDesktopSettings(ctx: AppContext, input: UpdateDesktopSettingsInput): { envFile: string; updatedKeys: string[] } {
+export async function updateDesktopSettings(
+  ctx: AppContext,
+  input: UpdateDesktopSettingsInput,
+): Promise<{ envFile: string; updatedKeys: string[] }> {
   const envPath = resolveWritableEnvPath()
-  mkdirSync(path.dirname(envPath), { recursive: true })
-  const current = parseEnvFile(envPath)
+  await mkdir(path.dirname(envPath), { recursive: true })
+  const existed = existsSync(envPath)
+  const current = await parseEnvFileAsync(envPath)
   const updatedKeys: string[] = []
 
   // Seed essential secrets for standalone home-PC installs if creating a brand-new .env.
-  if (!existsSync(envPath)) {
+  if (!existed) {
     if (!current.has('SESSION_SECRET') && ctx.config.SESSION_SECRET) current.set('SESSION_SECRET', ctx.config.SESSION_SECRET)
     if (!current.has('INTERNAL_TOKEN') && ctx.config.INTERNAL_TOKEN) current.set('INTERNAL_TOKEN', ctx.config.INTERNAL_TOKEN)
   }
@@ -223,9 +237,11 @@ export function updateDesktopSettings(ctx: AppContext, input: UpdateDesktopSetti
   for (const [k, v] of current.entries()) {
     lines.push(`${k}=${serializeEnvValue(v)}`)
   }
-  const tmpPath = `${envPath}.tmp-${process.pid}`
-  writeFileSync(tmpPath, `${lines.join('\n')}\n`, 'utf8')
-  renameSync(tmpPath, envPath)
+  const tmpPath = `${envPath}.tmp-${process.pid}-${randomUUID()}`
+  await writeFile(tmpPath, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 })
+  await chmod(tmpPath, 0o600).catch(() => {})
+  await rename(tmpPath, envPath)
+  await chmod(envPath, 0o600).catch(() => {})
 
   return { envFile: envPath, updatedKeys }
 }
@@ -307,7 +323,12 @@ export async function ensureDesktopOwner(ctx: AppContext): Promise<{
   return effectiveUser
 }
 
-export async function testLlmConnection(input: { baseUrl: string; model: string; apiKey: string }): Promise<{
+export async function testLlmConnection(input: {
+  baseUrl: string
+  model: string
+  apiKey: string
+  allowPrivate?: boolean
+}): Promise<{
   ok: boolean
   message: string
   latencyMs: number
@@ -316,6 +337,7 @@ export async function testLlmConnection(input: { baseUrl: string; model: string;
   const base = input.baseUrl.replace(/\/+$/, '')
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
   try {
+    await assertSafeHttpUrl(url, { allowPrivate: Boolean(input.allowPrivate) })
     const res = await fetch(url, {
       method: 'POST',
       headers: {

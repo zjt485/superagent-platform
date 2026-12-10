@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
 import { api } from '../../api'
 import { Avatar, Badge, Button, Card, EmptyState, ErrorState, Spinner, StatCard, useAsync } from '../../components'
-import { formatCost, formatNumber, labelOf, relativeTime } from '../../format'
+import { botAccent, formatCost, formatNumber, labelOf, relativeTime, safeUrl } from '../../format'
 import type { ProjectTabProps } from './types'
 import { policyLabel } from './types'
 import { WecomJoinCard } from './WecomJoinCard'
@@ -9,7 +9,7 @@ import { WecomJoinCard } from './WecomJoinCard'
 export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabProps) {
   const state = useAsync(() => api.projects.overview(project.id), [project.id])
   const workersState = useAsync(() => api.workbench.projectWorkersStats(project.id), [project.id])
-  if (state.loading) {
+  if (state.loading && !state.data) {
     return (
       <Card>
         <Spinner label="正在加载概览…" />
@@ -60,7 +60,7 @@ export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabPr
           </div>
         }
       >
-        {workersState.loading ? (
+        {workersState.loading && !workersState.data ? (
           <Spinner label="正在统计每个 Worker 工单完成情况…" />
         ) : workersState.error || !workersState.data ? (
           <ErrorState message={workersState.error ?? 'Worker 统计加载失败'} onRetry={workersState.reload} />
@@ -77,9 +77,9 @@ export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabPr
         ) : (
           <div className="worker-stats-grid">
             {workersState.data.workers.map(({ bot, stats, activeTicket, recentTickets }) => (
-              <div key={bot.id} className="worker-stat-card">
+              <div key={bot.id} className="worker-stat-card" data-accent={botAccent(bot.slug)}>
                 <div className="worker-stat-card__head">
-                  <Avatar name={bot.name} size="sm" />
+                  <Avatar name={bot.name} size="sm" accent={botAccent(bot.slug)} />
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <strong>{bot.name}</strong>
@@ -197,11 +197,14 @@ export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabPr
             <Badge tone="neutral" label="PR 不自动合并" />
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-            {groupLink ? (
-              <a className="btn btn--sm" href={groupLink} target="_blank" rel="noreferrer">
-                打开项目群 ↗
-              </a>
-            ) : null}
+            {(() => {
+              const safeGroupLink = safeUrl(groupLink)
+              return safeGroupLink ? (
+                <a className="btn btn--sm" href={safeGroupLink} target="_blank" rel="noopener noreferrer">
+                  打开项目群 ↗
+                </a>
+              ) : null
+            })()}
             <span className="small muted">群二维码 / 邀请链接在「IM 群」配置，新成员接受邀请后会看到入群入口。</span>
           </div>
         </Card>
@@ -231,7 +234,6 @@ export function OverviewTab({ project, role, refresh, onNavigate }: ProjectTabPr
       <Card
         title="最近工单"
         extra={<Button size="sm" variant="subtle" onClick={() => onNavigate('tickets')}>查看全部</Button>}
-        className="grid"
       >
         {data.recentTickets.length === 0 ? (
           <EmptyState title="还没有工单" hint="在项目群里 @bot 描述需求，或在「工单」页手动建单。" />

@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root persistent bot user; `/home/bot` is mounted as a per-bot named volume.
-RUN useradd -m -s /bin/bash -u 1001 bot \
+RUN useradd -m -s /bin/bash -u 10001 bot \
     && mkdir -p /home/bot/.browser-profile /workspace \
     && chown -R bot:bot /home/bot /workspace
 

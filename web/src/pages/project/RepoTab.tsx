@@ -109,8 +109,8 @@ export function RepoTab({ project, role }: ProjectTabProps) {
           </>
         }
       >
-        {state.loading ? <Spinner label="正在加载仓库…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载仓库…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && !repo ? (
           <EmptyState
             title="尚未绑定仓库"

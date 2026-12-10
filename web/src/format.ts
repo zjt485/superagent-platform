@@ -14,7 +14,18 @@ export const STATUS_LABELS: Record<string, string> = {
   queued: '排队中',
   working: '执行中',
   plan_review: '待审批计划',
-  idle: '等待触发',
+  idle: '空闲',
+  ready: '已就绪',
+  normal: '普通',
+  low: '低',
+  high: '高',
+  urgent: '紧急',
+  explicit: '显式指派',
+  weak: '宽松授权',
+  strong: '严格授权',
+  trigger: '消息触发',
+  console: '控制台',
+  routine: '定时巡检',
   review: '待评审',
   blocked: '受阻',
   answer: '等待回答',
@@ -102,4 +113,44 @@ export function initials(name: string): string {
 export function percent(part: number, total: number): number {
   if (!total) return 0
   return Math.round((part / total) * 100)
+}
+
+export type BotAccent = 'sky' | 'violet' | 'indigo' | 'emerald' | 'amber' | 'rose'
+
+const ROLE_ACCENTS: Record<string, BotAccent> = {
+  researcher: 'sky',
+  pm: 'violet',
+  engineer: 'indigo',
+  qa: 'emerald',
+}
+
+const ACCENT_PALETTE: BotAccent[] = ['indigo', 'sky', 'violet', 'emerald', 'amber', 'rose']
+
+export function botAccent(seed: string | null | undefined): BotAccent {
+  if (!seed) return 'indigo'
+  const key = seed.trim().toLowerCase()
+  if (ROLE_ACCENTS[key]) return ROLE_ACCENTS[key]
+  let hash = 0
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0
+  }
+  return ACCENT_PALETTE[hash % ACCENT_PALETTE.length] ?? 'indigo'
+}
+
+export function safeUrl(raw: string | null | undefined, allowDataImage = false): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (allowDataImage && /^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed
+  }
+  try {
+    const parsed = new URL(trimmed, typeof window !== 'undefined' ? window.location.origin : 'https://localhost')
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+    return null
+  } catch {
+    return null
+  }
 }

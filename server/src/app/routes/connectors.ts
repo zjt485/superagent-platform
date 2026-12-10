@@ -24,6 +24,8 @@ const createMcpSchema = z.object({
 
 const updateMcpSchema = createMcpSchema.partial()
 
+const INLINE_ARTIFACT_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'text/plain'])
+
 export function registerConnectorRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/projects/:id/mcp-servers', async (request) => {
     const user = requireUser(request)
@@ -94,10 +96,14 @@ export function registerConnectorRoutes(app: FastifyInstance, ctx: AppContext): 
     const user = requireUser(request)
     const projectId = uuidParam(request, 'id')
     const artifactId = uuidParam(request, 'artifactId')
-    const { artifact, buffer } = await getArtifactFile(ctx, projectId, artifactId, user)
+    const { artifact, stream } = await getArtifactFile(ctx, projectId, artifactId, user)
+    const baseMime = artifact.mimeType.split(';')[0]?.trim().toLowerCase() ?? ''
+    const disposition = INLINE_ARTIFACT_MIMES.has(baseMime) ? 'inline' : 'attachment'
     reply.header('content-type', artifact.mimeType)
     reply.header('cache-control', 'private, max-age=3600')
-    reply.header('content-disposition', 'inline')
-    return reply.send(buffer)
+    reply.header('content-security-policy', "default-src 'none'; sandbox")
+    reply.header('x-content-type-options', 'nosniff')
+    reply.header('content-disposition', disposition)
+    return reply.send(stream)
   })
 }

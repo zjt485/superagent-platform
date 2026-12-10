@@ -29,6 +29,7 @@ export interface DeliveryProvider {
 export interface GitDeliveryOptions {
   db: Database
   git: GitOps
+  localGit?: GitOps
   github: GitHubPort
   author: { name: string; email: string }
   branchPrefix?: string
@@ -50,7 +51,8 @@ export class GitDeliveryProvider implements DeliveryProvider {
       branchName(input.ticket.shortName ?? input.ticket.id.slice(0, 8), this.options.branchPrefix ?? 'agent/')
 
     if (repo.provider === 'local') {
-      const committed = await this.options.git.createBranchAndCommit({
+      const localGit = this.options.localGit ?? this.options.git
+      const committed = await localGit.createBranchAndCommit({
         dir: input.worktreePath,
         branch,
         baseBranch: repo.defaultBranch,

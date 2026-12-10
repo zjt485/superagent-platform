@@ -75,6 +75,13 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     }
   })
 
+  let publicOrigin: string | null = null
+  try {
+    publicOrigin = new URL(ctx.config.PUBLIC_BASE_URL).origin
+  } catch {
+    publicOrigin = null
+  }
+
   app.addHook('onRequest', async (request) => {
     const token = request.cookies?.sa_session
     if (token) {
@@ -87,7 +94,11 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       const origin = request.headers.origin
       if (origin) {
         try {
-          sameOrigin = new URL(origin).host === request.headers.host
+          const originUrl = new URL(origin)
+          sameOrigin =
+            ctx.config.NODE_ENV === 'production' && publicOrigin
+              ? originUrl.origin === publicOrigin
+              : originUrl.origin === publicOrigin || originUrl.host === request.headers.host
         } catch {
           sameOrigin = false
         }
@@ -96,10 +107,23 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     }
   })
 
-  app.addHook('onSend', async (_request, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     reply.header('x-content-type-options', 'nosniff')
     reply.header('x-frame-options', 'DENY')
     reply.header('referrer-policy', 'no-referrer')
+    if (!reply.hasHeader('content-security-policy')) {
+      reply.header(
+        'content-security-policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+      )
+    }
+    reply.header('permissions-policy', 'camera=(), microphone=(), geolocation=()')
+    if (ctx.config.PUBLIC_BASE_URL.startsWith('https://')) {
+      reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains')
+    }
+    if (request.url.startsWith('/v1/') && !reply.hasHeader('cache-control')) {
+      reply.header('cache-control', 'no-store')
+    }
     return payload
   })
 
@@ -121,8 +145,18 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       })
       return
     }
-    if ((error as { statusCode?: number }).statusCode === 429) {
+    const statusCode = (error as { statusCode?: number }).statusCode
+    if (statusCode === 429) {
       reply.code(429).send(errorBody(rateLimited()))
+      return
+    }
+    if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
+      reply.code(statusCode).send({
+        error: {
+          code: 'bad_request',
+          message: statusCode === 413 ? '请求体过大' : '请求参数或格式不合法',
+        },
+      })
       return
     }
     request.log.error({ err: error }, 'unhandled request error')

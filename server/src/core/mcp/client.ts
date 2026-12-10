@@ -1,5 +1,10 @@
 import { spawn } from 'node:child_process'
 import type { McpToolDescriptor } from '../../db/schema.js'
+import { assertSafeHttpUrl, readTextWithLimit, safeFetch } from '../../security/net.js'
+
+const MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
+const MCP_SECRET_REF_RE = /^MCP_SECRET_[A-Z0-9_]+$/
+const SCRUBBED_STDIO_ENV_KEYS = ['PATH', 'LANG', 'HOME', 'SystemRoot', 'COMSPEC', 'ComSpec', 'PATHEXT', 'LC_ALL'] as const
 
 export interface McpServerTarget {
   id: string
@@ -24,13 +29,25 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string; data?: unknown }
 }
 
-function resolveEnvRefs(envRefs: Record<string, string>, hostEnv: NodeJS.ProcessEnv): Record<string, string> {
+export function resolveEnvRefs(envRefs: Record<string, string>, hostEnv: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [targetKey, sourceRef] of Object.entries(envRefs ?? {})) {
+    if (!MCP_SECRET_REF_RE.test(sourceRef)) {
+      throw new Error(`invalid MCP envRef "${sourceRef}": must match MCP_SECRET_[A-Z0-9_]+`)
+    }
     const value = hostEnv[sourceRef]
     if (value !== undefined) out[targetKey] = value
   }
   return out
+}
+
+function buildScrubbedStdioEnv(hostEnv: NodeJS.ProcessEnv, resolvedEnv: Record<string, string>): Record<string, string> {
+  const base: Record<string, string> = {}
+  for (const key of SCRUBBED_STDIO_ENV_KEYS) {
+    const val = hostEnv[key]
+    if (val !== undefined) base[key] = val
+  }
+  return { ...base, ...resolvedEnv }
 }
 
 function parseSseOrJson(text: string): JsonRpcResponse {
@@ -62,11 +79,13 @@ function parseSseOrJson(text: string): JsonRpcResponse {
  */
 export class McpClient {
   private readonly fetchImpl: typeof fetch
+  private readonly customFetch: boolean
   private readonly timeoutMs: number
   private readonly hostEnv: NodeJS.ProcessEnv
 
   constructor(options: McpClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.customFetch = Boolean(options.fetchImpl)
     this.timeoutMs = options.timeoutMs ?? 20_000
     this.hostEnv = options.env ?? process.env
   }
@@ -118,6 +137,7 @@ export class McpClient {
     params: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    await assertSafeHttpUrl(server.endpointOrCmd, { skipDnsLookup: this.customFetch })
     const resolvedEnv = resolveEnvRefs(server.envRefs, this.hostEnv)
     const headers: Record<string, string> = {
       'content-type': 'application/json',
@@ -137,33 +157,45 @@ export class McpClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
 
     try {
-      const initRes = await this.fetchImpl(server.endpointOrCmd, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'superagent-platform', version: '0.2.0' },
-          },
-        }),
-        signal: controller.signal,
-      })
+      const initRes = await safeFetch(
+        server.endpointOrCmd,
+        {
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'superagent-platform', version: '0.2.0' },
+            },
+          }),
+          signal: controller.signal,
+        },
+        { skipDnsLookup: this.customFetch },
+      )
       const sessionId = initRes.headers.get('mcp-session-id')
       if (sessionId) headers['mcp-session-id'] = sessionId
       // Consume init response body without failing if server ignores initialize.
-      await initRes.text().catch(() => {})
+      await readTextWithLimit(initRes, MAX_MCP_BODY_BYTES).catch(() => {})
 
-      const callRes = await this.fetchImpl(server.endpointOrCmd, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method, params }),
-        signal: controller.signal,
-      })
-      const bodyText = await callRes.text()
+      const callRes = await safeFetch(
+        server.endpointOrCmd,
+        {
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method, params }),
+          signal: controller.signal,
+        },
+        { skipDnsLookup: this.customFetch },
+      )
+      const bodyText = await readTextWithLimit(callRes, MAX_MCP_BODY_BYTES)
       if (!callRes.ok) {
         throw new Error(`MCP HTTP ${callRes.status}: ${bodyText.slice(0, 300)}`)
       }
@@ -187,20 +219,42 @@ export class McpClient {
     const resolvedEnv = resolveEnvRefs(server.envRefs, this.hostEnv)
     return new Promise((resolve, reject) => {
       const child = spawn(server.endpointOrCmd, server.args ?? [], {
-        env: { ...this.hostEnv, ...resolvedEnv },
+        env: buildScrubbedStdioEnv(this.hostEnv, resolvedEnv),
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
       let buffer = ''
       let stderr = ''
       let settled = false
+      let initialized = false
+      let killTimer: ReturnType<typeof setTimeout> | null = null
+
+      const terminateChild = () => {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        if (killTimer === null) {
+          killTimer = setTimeout(() => {
+            if (!child.killed) {
+              try {
+                child.kill('SIGKILL')
+              } catch {
+                // ignore
+              }
+            }
+          }, 2000)
+          killTimer.unref()
+        }
+      }
 
       const finish = (err: Error | null, value?: unknown) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         signal?.removeEventListener('abort', onAbort)
-        child.kill('SIGTERM')
+        terminateChild()
         if (err) reject(err)
         else resolve(value)
       }
@@ -220,10 +274,17 @@ export class McpClient {
 
       child.stderr?.on('data', (chunk: Buffer) => {
         stderr += chunk.toString('utf8')
+        if (Buffer.byteLength(stderr) > MAX_MCP_BODY_BYTES) {
+          finish(new Error('MCP stdio stderr exceeded 4MB limit'))
+        }
       })
 
       child.stdout?.on('data', (chunk: Buffer) => {
         buffer += chunk.toString('utf8')
+        if (Buffer.byteLength(buffer) > MAX_MCP_BODY_BYTES) {
+          finish(new Error('MCP stdio stdout exceeded 4MB limit'))
+          return
+        }
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''
         for (const line of lines) {
@@ -231,6 +292,17 @@ export class McpClient {
           if (!trimmed.startsWith('{')) continue
           try {
             const msg = JSON.parse(trimmed) as JsonRpcResponse
+            if (msg.id === 1 && !initialized) {
+              initialized = true
+              if (msg.error) {
+                finish(new Error(`MCP initialize failed (${msg.error.code ?? -1}): ${msg.error.message ?? 'unknown'}`))
+                return
+              }
+              const notifPayload = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
+              const callPayload = JSON.stringify({ jsonrpc: '2.0', id: 2, method, params })
+              child.stdin?.write(`${notifPayload}\n${callPayload}\n`)
+              continue
+            }
             if (msg.id === 2) {
               if (msg.error) {
                 finish(new Error(`MCP error (${msg.error.code ?? -1}): ${msg.error.message ?? 'unknown'}`))
@@ -247,6 +319,10 @@ export class McpClient {
 
       child.on('error', (error) => finish(error))
       child.on('close', (code) => {
+        if (killTimer !== null) {
+          clearTimeout(killTimer)
+          killTimer = null
+        }
         if (!settled) {
           finish(new Error(`MCP stdio exited with code ${code}${stderr ? `: ${stderr.slice(0, 200)}` : ''}`))
         }
@@ -262,8 +338,7 @@ export class McpClient {
           clientInfo: { name: 'superagent-platform', version: '0.2.0' },
         },
       })
-      const callPayload = JSON.stringify({ jsonrpc: '2.0', id: 2, method, params })
-      child.stdin?.write(`${initPayload}\n${callPayload}\n`)
+      child.stdin?.write(`${initPayload}\n`)
     })
   }
 }

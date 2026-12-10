@@ -34,8 +34,17 @@ const ACTION_LABELS: Record<string, string> = {
   'run.timeout': 'Run 超时',
   'run.cancelled': 'Run 取消',
   'run.reaped': '回收失联 Run',
+  'turn.started': 'Turn 开始',
+  'turn.succeeded': 'Turn 成功',
+  'turn.failed': 'Turn 失败',
+  'turn.timeout': 'Turn 超时',
+  'turn.cancelled': 'Turn 取消',
   'github.pr_opened': '创建 PR',
   'github.pr_merged': 'PR 已合并',
+  'github.pr_closed': '关闭 PR',
+  'github.pr_reopened': '重开 PR',
+  'github.installation_recorded': '记录 GitHub 安装',
+  'github.unmatched': '未匹配 GitHub 事件',
   'github.comment': 'PR 评论',
   'github.ci_status': 'CI 状态',
   'notification.sent': '通知已发送',
@@ -43,6 +52,49 @@ const ACTION_LABELS: Record<string, string> = {
   'webhook.wecom': '企业微信回调',
   'webhook.duplicate': '重复回调',
   'webhook.duplicate_message': '重复消息',
+  'repo.local_bound': '绑定本地仓库',
+  'project.wecom_group_created': '创建企业微信群',
+  'wecom.group_created': '创建企业微信群',
+  'wecom.join_link_accepted': '接受企微入群',
+  'channel.auto_join_succeeded': '自动入群成功',
+  'channel.auto_join_failed': '自动入群失败',
+  'ticket.merged': '合并工单',
+  'ticket.closed': '关闭工单',
+  'ticket_created': 'Router 建单',
+  'ticket_appended': 'Router 追加工单',
+  'trigger_evaluated': 'Router 评估触发',
+  'approval': '工单审批',
+  'queued': '工单入队',
+  'command': '群内指令',
+  'ignored': '忽略消息',
+  'duplicate': '重复触发',
+  'bot.created': '创建 Bot',
+  'bot.updated': '更新 Bot',
+  'bot.archived': '归档 Bot',
+  'bot.templates_installed': '导入产研模板',
+  'room.created': '创建房间',
+  'room.updated': '更新房间',
+  'room.message_posted': '发送房间消息',
+  'approval.requested': '发起高危审批',
+  'approval.approved': '批准高危操作',
+  'approval.rejected': '拒绝高危操作',
+  'approval.revision_requested': '打回修改',
+  'mcp.create': '添加 MCP 服务器',
+  'mcp.created': '添加 MCP 服务器',
+  'mcp.update': '更新 MCP 服务器',
+  'mcp.updated': '更新 MCP 服务器',
+  'mcp.delete': '移除 MCP 服务器',
+  'mcp.removed': '移除 MCP 服务器',
+  'mcp.discover': '同步 MCP 工具',
+  'mcp.discovered': '同步 MCP 工具',
+  'routine.create': '创建巡检任务',
+  'routine.created': '创建巡检任务',
+  'routine.update': '更新巡检任务',
+  'routine.updated': '更新巡检任务',
+  'routine.delete': '删除巡检任务',
+  'routine.deleted': '删除巡检任务',
+  'routine.manual_run': '手动试跑巡检',
+  'routine.triggered': '触发巡检任务',
 }
 
 export function AuditTab({ project }: ProjectTabProps) {
@@ -72,8 +124,8 @@ export function AuditTab({ project }: ProjectTabProps) {
       </div>
 
       <Card>
-        {state.loading ? <Spinner label="正在加载审计…" /> : null}
-        {state.error ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
+        {state.loading && !state.data ? <Spinner label="正在加载审计…" /> : null}
+        {state.error && !state.data ? <ErrorState message={state.error} onRetry={state.reload} /> : null}
         {!state.loading && !state.error && items.length === 0 ? <EmptyState title="没有审计记录" hint="项目操作、消息、工单、运行与审批都会记录在这里。" /> : null}
         {items.length > 0 ? (
           <div className="table-wrap">
@@ -100,8 +152,10 @@ export function AuditTab({ project }: ProjectTabProps) {
                         </div>
                       </td>
                       <td>{entry.actorLabel ?? entry.actorId?.slice(0, 8) ?? '系统'}</td>
-                      <td className="small mono" style={{ wordBreak: 'break-all', maxWidth: 240 }}>
-                        {entry.target ?? '—'}
+                      <td className="small mono" style={{ maxWidth: 200 }}>
+                        <span className="truncate" style={{ display: 'block' }} title={entry.target ?? undefined}>
+                          {entry.target ?? '—'}
+                        </span>
                       </td>
                       <td>
                         {entry.metadata ? (

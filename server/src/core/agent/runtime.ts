@@ -8,6 +8,30 @@ import { shortId } from '../../domain/ids.js'
 import type { ExecutorReportOutput, ExecutorTurnPacket, TurnRuntime, TurnRuntimeInput, TurnRuntimeResult } from './types.js'
 import { TurnCancelledError } from './types.js'
 import { OpenAiTurnRuntime } from './openai.js'
+import { killProcessTree } from '../sandbox/process-tree.js'
+
+const PROCESS_SAFE_ENV_KEYS = [
+  'PATH',
+  'SystemRoot',
+  'ComSpec',
+  'PATHEXT',
+  'LANG',
+  'LC_ALL',
+  'CI',
+  'HOME',
+  'USERPROFILE',
+  'TEMP',
+  'TMP',
+] as const
+
+function safeProcessEnv(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const key of PROCESS_SAFE_ENV_KEYS) {
+    const val = process.env[key]
+    if (val !== undefined) out[key] = val
+  }
+  return out
+}
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -113,9 +137,10 @@ export class ProcessTurnRuntime implements TurnRuntime {
     const child = spawn(command, {
       cwd: input.workspace,
       shell: true,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
-        ...process.env,
+        ...safeProcessEnv(),
         ...input.env,
         SUPERAGENT_ROLE: input.role,
         SUPERAGENT_PROJECT_ID: input.projectId,
@@ -155,9 +180,9 @@ export class ProcessTurnRuntime implements TurnRuntime {
     let timedOut = false
     const killTimer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      killProcessTree(child)
     }, input.timeoutMs)
-    const onAbort = () => child.kill('SIGKILL')
+    const onAbort = () => killProcessTree(child)
     input.signal.addEventListener('abort', onAbort, { once: true })
     const exit = await new Promise<number | null>((resolve) => {
       child.on('close', (code) => resolve(code))

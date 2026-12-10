@@ -14,12 +14,25 @@ const createInviteSchema = z.object({
 })
 
 export function registerInviteRoutes(app: FastifyInstance, ctx: AppContext): void {
-  app.get('/v1/invites/:token', async (request) => {
+  const publicRateLimit = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }
+
+  app.get('/v1/invites/:token', publicRateLimit, async (request) => {
     const token = pathParam(request, 'token')
-    return { invite: await previewInvite(ctx, token) }
+    const invite = await previewInvite(ctx, token)
+    if (!invite.group) return { invite }
+    return {
+      invite: {
+        ...invite,
+        group: {
+          provider: invite.group.provider,
+          name: invite.group.name,
+          autoJoin: invite.group.autoJoin,
+        },
+      },
+    }
   })
 
-  app.post('/v1/invites/:token/accept', async (request, reply) => {
+  app.post('/v1/invites/:token/accept', publicRateLimit, async (request, reply) => {
     const user = requireUser(request)
     const token = pathParam(request, 'token')
     const result = await acceptInvite(ctx, token, user)
@@ -56,7 +69,7 @@ export function registerInviteRoutes(app: FastifyInstance, ctx: AppContext): voi
     const user = requireUser(request)
     const projectId = uuidParam(request)
     await requireProjectAccess(ctx, projectId, user.id, user.isAdmin, 'owner')
-    await revokeInvite(ctx, projectId, pathParam(request, 'inviteId'), user)
+    await revokeInvite(ctx, projectId, uuidParam(request, 'inviteId'), user)
     reply.code(204)
     return null
   })

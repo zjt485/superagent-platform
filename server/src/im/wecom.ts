@@ -55,6 +55,7 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     if (echo) {
       this.requireCrypto()
       if (!signature || !timestamp || !nonce) throw new AppError(401, 'unauthorized', 'missing WeCom signature parameters')
+      this.assertTimestampWindow(timestamp)
       if (!verifyWecomSignature({ token: this.options.token as string, timestamp, nonce, encrypt: echo, signature })) {
         throw new AppError(401, 'unauthorized', 'invalid WeCom signature')
       }
@@ -68,6 +69,7 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     if (!encrypt) throw new AppError(400, 'bad_request', 'missing WeCom Encrypt payload')
     this.requireCrypto()
     if (!signature || !timestamp || !nonce) throw new AppError(401, 'unauthorized', 'missing WeCom signature parameters')
+    this.assertTimestampWindow(timestamp)
     if (!verifyWecomSignature({ token: this.options.token as string, timestamp, nonce, encrypt, signature })) {
       throw new AppError(401, 'unauthorized', 'invalid WeCom signature')
     }
@@ -113,6 +115,13 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     }
   }
 
+  private assertTimestampWindow(timestamp: string): void {
+    const ts = Number(timestamp)
+    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts * 1000) > 5 * 60_000) {
+      throw new AppError(401, 'unauthorized', 'WeCom callback timestamp is outside the allowed window')
+    }
+  }
+
   private requireCrypto(): void {
     if (!this.options.corpId || !this.options.token || !this.options.encodingAesKey) {
       throw new AppError(503, 'internal', 'WeCom callback credentials are not configured')
@@ -123,10 +132,24 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     const webhookUrl = asString(asRecord(input.channelConfig).webhookUrl)
     const text = input.card ? [input.card.title, input.card.body, input.card.url].filter(Boolean).join('\n') : input.text
     if (webhookUrl) {
-      const response = await this.fetchImpl(webhookUrl, {
+      let parsedWebhook: URL
+      try {
+        parsedWebhook = new URL(webhookUrl)
+      } catch {
+        throw new AppError(400, 'bad_request', 'invalid WeCom webhookUrl')
+      }
+      if (
+        parsedWebhook.protocol !== 'https:' ||
+        parsedWebhook.hostname !== 'qyapi.weixin.qq.com' ||
+        parsedWebhook.pathname !== '/cgi-bin/webhook/send'
+      ) {
+        throw new AppError(400, 'bad_request', 'disallowed WeCom webhookUrl')
+      }
+      const response = await this.fetchImpl(parsedWebhook.toString(), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
+        signal: AbortSignal.timeout(15_000),
       })
       const payload = (await response.json().catch(() => ({}))) as Json
       if (!response.ok || Number(payload.errcode ?? 0) !== 0) {
@@ -154,7 +177,9 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
       corpid: this.options.corpId ?? '',
       corpsecret: this.options.secret ?? '',
     })
-    const response = await this.fetchImpl(`${this.options.apiBase}/cgi-bin/gettoken?${query.toString()}`)
+    const response = await this.fetchImpl(`${this.options.apiBase}/cgi-bin/gettoken?${query.toString()}`, {
+      signal: AbortSignal.timeout(15_000),
+    })
     const payload = (await response.json().catch(() => ({}))) as Json
     const token = asString(payload.access_token)
     if (!response.ok || !token) throw new AppError(502, 'internal', `WeCom gettoken failed: ${asString(payload.errmsg) ?? response.status}`)
@@ -166,6 +191,7 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     const response = await this.fetchImpl(`${this.options.apiBase}${path}`, {
       ...init,
       headers: { 'content-type': 'application/json', ...(init.headers as Record<string, string> | undefined) },
+      signal: init.signal ?? AbortSignal.timeout(15_000),
     })
     if (!response.ok) throw new AppError(502, 'internal', `WeCom API ${path} failed with HTTP ${response.status}`)
     return (await response.json().catch(() => ({}))) as T
@@ -237,6 +263,38 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     return { added: input.externalUserIds.filter((id) => !existing.includes(id)) }
   }
 
+  async listOrgUsers(): Promise<Array<{ userId: string; name: string; departmentIds: number[] }>> {
+    if (!this.options.corpId || !this.options.secret) {
+      throw new AppError(503, 'internal', '企业微信未配置自建应用（CorpID/Secret）')
+    }
+    const token = await this.accessToken()
+    const payload = await this.request<Json>(
+      `/cgi-bin/user/simplelist?access_token=${encodeURIComponent(token)}&department_id=1&fetch_child=1`,
+      { method: 'GET' },
+    )
+    const errcode = Number(payload.errcode ?? 0)
+    if (errcode !== 0) {
+      const errmsg = asString(payload.errmsg) ?? 'unknown error'
+      throw new AppError(
+        422,
+        'bad_request',
+        `无法读取企微通讯录（errcode=${errcode}: ${errmsg}），请检查自建应用可见范围或改用群内拉机器人一键绑定`,
+      )
+    }
+    return asArray(payload.userlist)
+      .map((raw) => {
+        const item = asRecord(raw)
+        const userId = asString(item.userid)?.trim()
+        if (!userId) return null
+        return {
+          userId,
+          name: asString(item.name)?.trim() || userId,
+          departmentIds: asArray(item.department).map((d) => Number(d)).filter((n) => Number.isFinite(n)),
+        }
+      })
+      .filter((entry): entry is { userId: string; name: string; departmentIds: number[] } => entry !== null)
+  }
+
   authorizeUrl(input: { state: string; redirectUri: string; userAgent?: string | null }): string {
     const isExternalBrowser = Boolean(input.userAgent && !/wxwork/i.test(input.userAgent))
     if (isExternalBrowser && this.options.agentId) {
@@ -263,12 +321,14 @@ export class WecomAdapter implements ImAdapter, OAuthProvider {
     const token = await this.accessToken()
     const userResponse = await this.fetchImpl(
       `${this.options.apiBase}/cgi-bin/auth/getuserinfo?access_token=${encodeURIComponent(token)}&code=${encodeURIComponent(input.code)}`,
+      { signal: AbortSignal.timeout(15_000) },
     )
     const userPayload = (await userResponse.json().catch(() => ({}))) as Json
     const userId = asString(userPayload.UserId) ?? asString(userPayload.userid)
     if (!userId) throw new AppError(401, 'unauthorized', 'WeCom OAuth did not return a user id')
     const detailResponse = await this.fetchImpl(
       `${this.options.apiBase}/cgi-bin/user/get?access_token=${encodeURIComponent(token)}&userid=${encodeURIComponent(userId)}`,
+      { signal: AbortSignal.timeout(15_000) },
     )
     const detail = (await detailResponse.json().catch(() => ({}))) as Json
     return {

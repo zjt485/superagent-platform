@@ -4,8 +4,6 @@ x-app: &app
   build:
     context: .
     dockerfile: Dockerfile
-  env_file:
-    - .env
   environment:
     NODE_ENV: production
     HOST: 0.0.0.0
@@ -51,7 +49,12 @@ services:
 
   api:
     <<: *app
+    env_file:
+      - .env
     command: ["node", "dist/index.js"]
+    stop_grace_period: 30s
+    volumes:
+      - workspaces:/data/workspaces
     expose:
       - "3000"
     healthcheck:
@@ -67,17 +70,44 @@ services:
     # For per-Bot Docker sandbox mode (`sandboxConfig.mode = 'docker'`), first build:
     #   docker build -f deploy/bot-sandbox.Dockerfile -t superagent-bot-sandbox:latest .
     command: ["node", "dist/core-worker-main.js"]
+    stop_grace_period: 60s
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: "3000"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: postgres://superagent:${POSTGRES_PASSWORD}@postgres:5432/superagent
+      DB_POOL_MAX: ${DB_POOL_MAX:-10}
       REDIS_URL: redis://redis:6379
       QUEUE_DRIVER: redis
+      MIGRATE_ON_START: "false"
       WORKSPACES_DIR: /data/workspaces
+      KEEP_WORKSPACES: ${KEEP_WORKSPACES:-false}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-superagent-bot-sandbox:latest}
       CORE_ROUTER: ${CORE_ROUTER:-rule}
+      CORE_POLL_INTERVAL_MS: ${CORE_POLL_INTERVAL_MS:-1000}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      RUN_LEASE_SECONDS: ${RUN_LEASE_SECONDS:-120}
+      AGENT_RUNTIME: ${AGENT_RUNTIME:-fake}
+      AGENT_TIMEOUT_MINUTES: ${AGENT_TIMEOUT_MINUTES:-45}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-4096}
+      LLM_MAX_STEPS: ${LLM_MAX_STEPS:-20}
+      LLM_INPUT_COST_PER_1M: ${LLM_INPUT_COST_PER_1M:-0}
+      LLM_OUTPUT_COST_PER_1M: ${LLM_OUTPUT_COST_PER_1M:-0}
+      GITHUB_MODE: ${GITHUB_MODE:-auto}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_API_BASE: ${GITHUB_API_BASE:-https://api.github.com}
+      GITHUB_WEB_BASE: ${GITHUB_WEB_BASE:-https://github.com}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-Superagent}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-superagent@example.invalid}
     volumes:
       - workspaces:/data/workspaces
     depends_on:
@@ -101,7 +131,7 @@ services:
       - caddyconfig:/config
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

@@ -13,6 +13,7 @@ export interface LlmRouterOptions {
   outputCostPer1M?: number
   fetchImpl?: typeof fetch
   maxAttempts?: number
+  retryDelayMs?: number
 }
 
 interface ChatResponse {
@@ -53,6 +54,23 @@ function extractJson(value: unknown): unknown {
   }
 }
 
+function formatErrorWithCause(error: unknown): Error {
+  if (!(error instanceof Error)) return new Error(String(error))
+  const cause = (error as { cause?: unknown }).cause
+  if (!cause) return error
+  const causeObj = typeof cause === 'object' ? (cause as { code?: unknown; message?: unknown }) : null
+  const code = typeof causeObj?.code === 'string' && causeObj.code.length > 0 ? causeObj.code : ''
+  const causeMessage =
+    cause instanceof Error
+      ? cause.message
+      : typeof causeObj?.message === 'string'
+        ? causeObj.message
+        : String(cause)
+  const detail = [code, causeMessage].filter(Boolean).join(': ')
+  if (!detail || error.message.includes(detail)) return error
+  return new Error(`${error.message} (${detail})`, { cause })
+}
+
 /** OpenAI-compatible single-call Router. The model only returns decisions JSON. */
 export class LlmRouterModel implements RouterModel {
   readonly name = 'llm'
@@ -63,7 +81,8 @@ export class LlmRouterModel implements RouterModel {
   }
 
   async decide(context: RouterDecisionContext): Promise<RouterOutput> {
-    const attempts = this.options.maxAttempts ?? 2
+    const attempts = this.options.maxAttempts ?? 3
+    const retryDelayMs = this.options.retryDelayMs ?? (this.options.fetchImpl ? 0 : 500)
     let lastError: unknown
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
@@ -109,8 +128,11 @@ export class LlmRouterModel implements RouterModel {
         return parsed
       } catch (error) {
         lastError = error
+        if (attempt < attempts - 1 && retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs * (attempt + 1)))
+        }
       }
     }
-    throw lastError instanceof Error ? lastError : new Error(String(lastError))
+    throw formatErrorWithCause(lastError)
   }
 }

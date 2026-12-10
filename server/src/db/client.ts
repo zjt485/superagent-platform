@@ -36,13 +36,28 @@ export interface OpenDatabaseOptions {
 
 export async function openDatabase(config: Config, options: OpenDatabaseOptions = {}): Promise<DatabaseHandle> {
   if (config.DATABASE_URL && !options.memory) {
-    const client = postgres(config.DATABASE_URL, { max: 10, onnotice: () => {} })
+    const client = postgres(config.DATABASE_URL, {
+      max: config.DB_POOL_MAX,
+      idle_timeout: 30,
+      connect_timeout: 10,
+      max_lifetime: 1800,
+      connection: { statement_timeout: 30000 },
+      onnotice: () => {},
+    })
     const db = drizzlePostgres(client, { schema }) as unknown as Database
     const handle: DatabaseHandle = {
       db,
       kind: 'postgres',
       async migrate() {
-        await migratePostgres(db as never, { migrationsFolder: MIGRATIONS_FOLDER })
+        const reserved = await client.reserve()
+        try {
+          await reserved`SELECT pg_advisory_lock(728391042)`
+          const lockDb = drizzlePostgres(reserved, { schema })
+          await migratePostgres(lockDb as never, { migrationsFolder: MIGRATIONS_FOLDER })
+        } finally {
+          await reserved`SELECT pg_advisory_unlock(728391042)`.catch(() => {})
+          reserved.release()
+        }
       },
       async close() {
         await client.end({ timeout: 5 })

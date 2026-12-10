@@ -45,11 +45,12 @@ export function clearSessionCookie(reply: FastifyReply): void {
   reply.clearCookie(SESSION_COOKIE, { path: '/' })
 }
 
-export function setOAuthCookie(reply: FastifyReply, state: string): void {
+export function setOAuthCookie(config: Config, reply: FastifyReply, state: string): void {
   reply.setCookie(OAUTH_COOKIE, state, {
     path: '/v1/auth',
     httpOnly: true,
     sameSite: 'lax',
+    secure: config.PUBLIC_BASE_URL.startsWith('https://'),
     maxAge: 600,
   })
 }

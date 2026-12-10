@@ -68,6 +68,17 @@ export interface TurnCheckpoint {
     arguments: string
     args: Record<string, unknown>
   }
+  remainingToolCalls?: Array<{
+    id: string
+    type: 'function'
+    function: { name: string; arguments: string }
+  }>
+  pendingHandoff?: {
+    toBotSlug: string
+    summary: string
+    context: string
+    expectedOutput?: string
+  } | null
 }
 export const evaluationStatusEnum = pgEnum('evaluation_status', ['queued', 'running', 'decided', 'unavailable'])
 export const mandateStrengthEnum = pgEnum('mandate_strength', ['explicit', 'inferred'])

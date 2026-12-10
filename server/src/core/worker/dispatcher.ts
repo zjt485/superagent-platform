@@ -39,9 +39,9 @@ import { dayKey } from '../../services/usage.js'
 import { receiveCoreTrigger } from '../intake.js'
 import { nextStage } from '../domain/stage.js'
 import type { Report, TicketStage } from '../domain/types.js'
-import { listUndeliveredInputs, markInputsDelivered } from '../store/inputs.js'
+import { insertTicketInput, listUndeliveredInputs, markInputsDelivered } from '../store/inputs.js'
 import { setTicketDelivery, setTicketStage, setTicketWorktree } from '../store/tickets.js'
-import { finishTurn } from '../store/turns.js'
+import { finishTurn, insertTurn, nextTurnSeq } from '../store/turns.js'
 import { branchName } from '../domain/ids.js'
 import type { DeliveryProvider } from './delivery.js'
 import type { Executor } from './executor.js'
@@ -328,85 +328,16 @@ export async function dispatchOnce(options: DispatcherOptions): Promise<boolean>
   let worktreePath = ticket.worktreePath ?? join(root, 'tickets', ticket.id)
   let transcriptPath = join(transcriptRoot, 'transcripts', `${ticket.id}.jsonl`)
 
-  if (options.workspace !== undefined) {
-    const workspace = await options.workspace.ensure({ project, ticket, turn })
-    worktreePath = workspace.worktreePath
-    transcriptPath = workspace.transcriptPath
-    if (ticket.worktreePath !== worktreePath) {
-      await setTicketWorktree(options.db, ticket.id, {
-        branch: ticket.branch ?? branchName(ticket.shortName ?? ticket.id.slice(0, 8)),
-        worktreePath,
-        baseRef: ticket.baseRef,
-        at,
-      })
-    }
-  }
-
   const assignedBotId = turn.botId ?? ticket.botId ?? null
   const [assignedBot] =
     assignedBotId !== null ? await options.db.select().from(bots).where(eq(bots.id, assignedBotId)) : [undefined]
   const bus = options.events ?? defaultEventBus
 
-  if (assignedBot) {
-    await options.db.update(bots).set({ lastActiveAt: at, updatedAt: at }).where(eq(bots.id, assignedBot.id))
-    bus.publish(project.id, 'bot.status', {
-      botId: assignedBot.id,
-      slug: assignedBot.slug,
-      state: 'working',
-      ticketId: ticket.id,
-      turnId: turn.id,
-    })
-  }
-
-  const inputs = await listUndeliveredInputs(options.db, ticket.id)
-  await markInputsDelivered(options.db, inputs.map((input) => input.id), turn.id, at)
-  const built = await buildPacket(options.db, project, ticket, turn, inputs, assignedBot ?? null)
-  if (inputs.length > 0) {
-    await options.db.insert(sessionMessages).values({
-      id: newId(),
-      projectId: project.id,
-      sessionId: turn.sessionId,
-      turnId: turn.id,
-      role: 'user',
-      content: inputs.map((input) => `[${input.source}] ${input.text}`).join('\n').slice(0, 20_000),
-      createdAt: at,
-    })
-  }
-
-  const controller = new AbortController()
-  const heartbeatIntervalMs = options.heartbeatMs ?? 15_000
-  const heartbeatTimer =
-    heartbeatIntervalMs > 0
-      ? setInterval(() => {
-          void options.db
-            .update(sessionTurns)
-            .set({ heartbeatAt: options.now() })
-            .where(and(eq(sessionTurns.id, turn.id), eq(sessionTurns.status, 'running')))
-            .catch(() => {})
-        }, heartbeatIntervalMs)
-      : null
-  const cancelTimer = setInterval(() => {
-    void options.db
-      .select({ status: sessionTurns.status, cancelRequestedAt: sessionTurns.cancelRequestedAt })
-      .from(sessionTurns)
-      .where(eq(sessionTurns.id, turn.id))
-      .then(([row]) => {
-        if (row?.status === 'cancelled' || row?.cancelRequestedAt !== null) controller.abort()
-      })
-      .catch(() => {})
-  }, 1500)
-
+  let built: { packet: ExecutorTurnPacket; prompt: string }
+  let inputs: TicketInputRow[]
   let resumeFrom: TurnResumeInput | undefined
-  if (turn.kind === 'resume' && turn.input && typeof turn.input === 'object') {
-    const meta = turn.input as { sourceTurnId?: string; decision?: string; comment?: string | null }
-    if (typeof meta.sourceTurnId === 'string') {
-      const [sourceTurn] = await options.db.select().from(sessionTurns).where(eq(sessionTurns.id, meta.sourceTurnId))
-      const checkpoint = sourceTurn?.checkpoint as TurnCheckpoint | null | undefined
-      if (checkpoint && (meta.decision === 'approved' || meta.decision === 'rejected' || meta.decision === 'revision_requested')) {
-        resumeFrom = { checkpoint, decision: meta.decision, comment: meta.comment ?? null }
-      }
-    }
-  }
+  let browserRunner: BrowserToolRunner | undefined
+  let activeMcpServers: typeof mcpServers.$inferSelect[] = []
 
   const emitTurnEvent = async (event: { type: string; message?: string; payload?: unknown }) => {
     const eventAt = options.now()
@@ -433,55 +364,152 @@ export async function dispatchOnce(options: DispatcherOptions): Promise<boolean>
     })
   }
 
-  let sandboxHomeDir: string | undefined
-  if (options.sandbox) {
-    try {
-      const handle = await options.sandbox.ensureRunning({
-        botId: assignedBot?.id ?? 'default',
-        workspacePath: worktreePath,
-        ...(assignedBot?.sandboxConfig ? { sandboxConfig: assignedBot.sandboxConfig } : {}),
-      })
-      sandboxHomeDir = handle.homeDir
-      if (assignedBot) {
-        await options.db
-          .update(bots)
-          .set({ sandboxState: 'running', containerId: handle.containerId, updatedAt: at })
-          .where(eq(bots.id, assignedBot.id))
-      }
-    } catch {
-      if (assignedBot) {
-        await options.db
-          .update(bots)
-          .set({ sandboxState: 'error', updatedAt: at })
-          .where(eq(bots.id, assignedBot.id))
+  try {
+    if (options.workspace !== undefined) {
+      const workspace = await options.workspace.ensure({ project, ticket, turn })
+      worktreePath = workspace.worktreePath
+      transcriptPath = workspace.transcriptPath
+      if (ticket.worktreePath !== worktreePath) {
+        await setTicketWorktree(options.db, ticket.id, {
+          branch: ticket.branch ?? branchName(ticket.shortName ?? ticket.id.slice(0, 8)),
+          worktreePath,
+          baseRef: ticket.baseRef,
+          at,
+        })
       }
     }
-  }
 
-  const allEnabledMcp = await options.db
-    .select()
-    .from(mcpServers)
-    .where(and(eq(mcpServers.projectId, project.id), eq(mcpServers.enabled, true)))
-  const allowedMcpIds = assignedBot?.toolPolicy?.mcpServerIds
-  const activeMcpServers =
-    allowedMcpIds && allowedMcpIds.length > 0
-      ? allEnabledMcp.filter((server) => allowedMcpIds.includes(server.id))
-      : allEnabledMcp
-
-  const browserEnabled = assignedBot?.sandboxConfig?.browserEnabled !== false
-  const browserRunner = browserEnabled
-    ? new BrowserToolRunner({
-        db: options.db,
-        rootDir: options.artifactsRoot ?? root,
-        projectId: project.id,
+    if (assignedBot) {
+      await options.db.update(bots).set({ lastActiveAt: at, updatedAt: at }).where(eq(bots.id, assignedBot.id))
+      bus.publish(project.id, 'bot.status', {
+        botId: assignedBot.id,
+        slug: assignedBot.slug,
+        state: 'working',
         ticketId: ticket.id,
         turnId: turn.id,
-        botId: assignedBot?.id ?? null,
-        ...(sandboxHomeDir ? { botHomeDir: sandboxHomeDir } : {}),
-        now: options.now,
-        onEvent: emitTurnEvent,
       })
-    : undefined
+    }
+
+    inputs = await listUndeliveredInputs(options.db, ticket.id)
+    await markInputsDelivered(options.db, inputs.map((input) => input.id), turn.id, at)
+    built = await buildPacket(options.db, project, ticket, turn, inputs, assignedBot ?? null)
+    if (inputs.length > 0) {
+      await options.db.insert(sessionMessages).values({
+        id: newId(),
+        projectId: project.id,
+        sessionId: turn.sessionId,
+        turnId: turn.id,
+        role: 'user',
+        content: inputs.map((input) => `[${input.source}] ${input.text}`).join('\n').slice(0, 20_000),
+        createdAt: at,
+      })
+    }
+
+    if (turn.kind === 'resume' && turn.input && typeof turn.input === 'object') {
+      const meta = turn.input as { sourceTurnId?: string; decision?: string; comment?: string | null }
+      if (typeof meta.sourceTurnId === 'string') {
+        const [sourceTurn] = await options.db.select().from(sessionTurns).where(eq(sessionTurns.id, meta.sourceTurnId))
+        const checkpoint = sourceTurn?.checkpoint as TurnCheckpoint | null | undefined
+        if (checkpoint && (meta.decision === 'approved' || meta.decision === 'rejected' || meta.decision === 'revision_requested')) {
+          resumeFrom = { checkpoint, decision: meta.decision, comment: meta.comment ?? null }
+        }
+      }
+    }
+
+    let sandboxHomeDir: string | undefined
+    if (options.sandbox) {
+      try {
+        const handle = await options.sandbox.ensureRunning({
+          botId: assignedBot?.id ?? 'default',
+          workspacePath: worktreePath,
+          ...(assignedBot?.sandboxConfig ? { sandboxConfig: assignedBot.sandboxConfig } : {}),
+        })
+        sandboxHomeDir = handle.mode === 'local' ? handle.homeDir : undefined
+        if (assignedBot) {
+          await options.db
+            .update(bots)
+            .set({ sandboxState: 'running', containerId: handle.containerId, updatedAt: at })
+            .where(eq(bots.id, assignedBot.id))
+        }
+      } catch {
+        if (assignedBot) {
+          await options.db
+            .update(bots)
+            .set({ sandboxState: 'error', updatedAt: at })
+            .where(eq(bots.id, assignedBot.id))
+        }
+      }
+    }
+
+    const allEnabledMcp = await options.db
+      .select()
+      .from(mcpServers)
+      .where(and(eq(mcpServers.projectId, project.id), eq(mcpServers.enabled, true)))
+    const allowedMcpIds = assignedBot?.toolPolicy?.mcpServerIds
+    activeMcpServers =
+      allowedMcpIds && allowedMcpIds.length > 0
+        ? allEnabledMcp.filter((server) => allowedMcpIds.includes(server.id))
+        : allEnabledMcp
+
+    const browserEnabled = assignedBot?.sandboxConfig?.browserEnabled !== false
+    browserRunner = browserEnabled
+      ? new BrowserToolRunner({
+          db: options.db,
+          rootDir: options.artifactsRoot ?? root,
+          projectId: project.id,
+          ticketId: ticket.id,
+          turnId: turn.id,
+          botId: assignedBot?.id ?? null,
+          ...(sandboxHomeDir ? { botHomeDir: sandboxHomeDir } : {}),
+          now: options.now,
+          onEvent: emitTurnEvent,
+        })
+      : undefined
+  } catch (setupError) {
+    const failAt = options.now()
+    const summary = `准备执行环境失败：${setupError instanceof Error ? setupError.message.slice(0, 450) : String(setupError).slice(0, 450)}`
+    const finished = await finishTurn(options.db, turn.id, { status: 'failed', error: summary, at: failAt, requireRunning: true })
+    if (finished) {
+      await setTicketStage(options.db, ticket.id, 'failed', failAt)
+      await options.db
+        .update(agentSessions)
+        .set({ status: 'idle', lastTurnAt: failAt, updatedAt: failAt })
+        .where(eq(agentSessions.id, turn.sessionId))
+      if (assignedBot) {
+        bus.publish(project.id, 'bot.status', {
+          botId: assignedBot.id,
+          slug: assignedBot.slug,
+          state: 'idle',
+          ticketId: ticket.id,
+          turnId: turn.id,
+        })
+      }
+    }
+    return true
+  }
+
+  const controller = new AbortController()
+  const heartbeatIntervalMs = options.heartbeatMs ?? 15_000
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          void options.db
+            .update(sessionTurns)
+            .set({ heartbeatAt: options.now() })
+            .where(and(eq(sessionTurns.id, turn.id), eq(sessionTurns.status, 'running')))
+            .catch(() => {})
+        }, heartbeatIntervalMs)
+      : null
+  const cancelTimer = setInterval(() => {
+    void options.db
+      .select({ status: sessionTurns.status, cancelRequestedAt: sessionTurns.cancelRequestedAt })
+      .from(sessionTurns)
+      .where(eq(sessionTurns.id, turn.id))
+      .then(([row]) => {
+        if (row?.status === 'cancelled' || row?.cancelRequestedAt !== null) controller.abort()
+      })
+      .catch(() => {})
+  }, 1500)
 
   let report: Report
   let cancelled = false
@@ -685,14 +713,19 @@ export async function dispatchOnce(options: DispatcherOptions): Promise<boolean>
   const tokens = report.tokens ?? 0
   const cost = report.cost ?? 0
   const turnStatus = report.status === 'failed' ? 'failed' : 'succeeded'
-  await finishTurn(options.db, turn.id, {
+  const finished = await finishTurn(options.db, turn.id, {
     status: turnStatus,
     result: report,
     error: report.status === 'failed' ? report.summary : null,
     tokens,
     cost,
     at: finishedAt,
+    requireRunning: true,
   })
+  if (!finished) {
+    // Turn was already timed out or cancelled concurrently; abort post-turn side effects.
+    return true
+  }
 
   await options.db.insert(auditLogs).values({
     projectId: project.id,
@@ -896,6 +929,32 @@ export async function dispatchOnce(options: DispatcherOptions): Promise<boolean>
     .update(agentSessions)
     .set({ status: 'idle', lastTurnAt: finishedAt, updatedAt: finishedAt })
     .where(eq(agentSessions.id, turn.sessionId))
+
+  if (report.status === 'progress' && next === 'working' && report.handoff === undefined && (turn.seq ?? 1) < 4) {
+    const contInput = await insertTicketInput(options.db, {
+      id: newId(),
+      projectId: project.id,
+      ticketId: ticket.id,
+      triggerId: null,
+      source: 'system',
+      kind: 'system',
+      text: '上一轮返回了 progress 阶段汇报。请直接基于当前工作区已有文件继续完成剩余任务、运行测试验证，完成后返回 ready。',
+      isPerson: false,
+      at: finishedAt,
+    })
+    const seq = await nextTurnSeq(options.db, ticket.id)
+    await insertTurn(options.db, {
+      id: newId(),
+      projectId: project.id,
+      sessionId: turn.sessionId,
+      ticketId: ticket.id,
+      botId: turn.botId ?? assignedBot?.id ?? null,
+      model: turn.model ?? null,
+      seq,
+      inputIds: [contInput.id],
+      at: finishedAt,
+    })
+  }
 
   if (assignedBot) {
     bus.publish(project.id, 'bot.status', {

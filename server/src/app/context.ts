@@ -9,6 +9,7 @@ import type { OutboxSender } from '../services/outbox.js'
 import type { ChannelProvider } from '../domain/status.js'
 import type { ProjectEventBus } from '../services/events.js'
 import type { WecomBotStatus } from '../im/wecom-bot.js'
+import type { WecomDiscoveryStore } from '../services/wecom-discovery.js'
 
 /** Everything an HTTP handler may reach; built once in the API entrypoint. */
 export interface AppContext {
@@ -23,5 +24,7 @@ export interface AppContext {
   github: GitHubPort
   senders: Map<ChannelProvider, OutboxSender>
   wecomBotStatus?: () => WecomBotStatus
+  wecomDiscovery?: WecomDiscoveryStore
+  reloadWecomBot?: (creds: { botId: string; secret: string; botName?: string; wsUrl?: string }) => Promise<WecomBotStatus>
   startedAt: Date
 }

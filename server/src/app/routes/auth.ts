@@ -32,7 +32,18 @@ const providerOf = (request: Parameters<typeof pathParam>[0]): 'feishu' | 'wecom
   return provider
 }
 
+function isLoopbackBaseUrl(rawUrl: string): boolean {
+  try {
+    const { hostname } = new URL(rawUrl)
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '0.0.0.0'
+  } catch {
+    return false
+  }
+}
+
 export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void {
+  const authRateLimit = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }
+
   app.get('/v1/session', async (request) => ({
     user: request.user,
     appName: ctx.config.APP_NAME,
@@ -44,7 +55,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
     },
   }))
 
-  app.post('/v1/auth/dev-login', async (request, reply) => {
+  app.post('/v1/auth/dev-login', authRateLimit, async (request, reply) => {
     if (!ctx.config.AUTH_DEV_LOGIN) throw new AppError(404, 'not_found', '开发登录未开启')
     const body = parseBody(devLoginSchema, request)
     const session = await devLogin(ctx, body)
@@ -53,30 +64,33 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
     return { user: session.user }
   })
 
-  app.post('/v1/auth/logout', async (request, reply) => {
+  app.post('/v1/auth/logout', authRateLimit, async (request, reply) => {
     const token = request.cookies?.sa_session
     await destroySession(ctx, token)
     clearSessionCookie(reply)
     return { ok: true }
   })
 
-  app.get('/v1/auth/:provider/start', async (request, reply) => {
+  app.get('/v1/auth/:provider/start', authRateLimit, async (request, reply) => {
     const provider = providerOf(request)
     const oauth = ctx.oauth[provider]
     if (!oauth) throw new AppError(404, 'not_found', `${provider} 登录未配置`)
+    if (provider === 'wecom' && isLoopbackBaseUrl(ctx.config.PUBLIC_BASE_URL)) {
+      return reply.redirect('/login?error=wecom_local_callback')
+    }
     const query = queryOf(request)
     const state = createOAuthState(ctx.config, {
       provider,
       returnTo: safeReturnTo(query.returnTo),
       ...(query.invite ? { inviteToken: query.invite } : {}),
     })
-    setOAuthCookie(reply, state)
+    setOAuthCookie(ctx.config, reply, state)
     const redirectUri = `${ctx.config.PUBLIC_BASE_URL}/v1/auth/${provider}/callback`
     const userAgent = typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null
     return reply.redirect(oauth.authorizeUrl({ state, redirectUri, userAgent }))
   })
 
-  app.get('/v1/auth/:provider/callback', async (request, reply) => {
+  app.get('/v1/auth/:provider/callback', authRateLimit, async (request, reply) => {
     const provider = providerOf(request)
     const oauth = ctx.oauth[provider]
     if (!oauth) throw new AppError(404, 'not_found', `${provider} 登录未配置`)

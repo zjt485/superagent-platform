@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { BotSandboxConfig } from '../../db/schema.js'
+import { killProcessTree } from './process-tree.js'
 import type { SandboxExecResult, SandboxHandle, SandboxProvider, SandboxRunInput } from './provider.js'
 
 const MAX_TOOL_OUTPUT = 20_000
@@ -10,11 +11,39 @@ function safeBotId(botId: string): string {
   return botId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default'
 }
 
-function buildLocalEnv(homeDir: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
-  const allowed = ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'LANG', 'LC_ALL', 'CI']
+export function buildLocalEnv(homeDir: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const allowed = [
+    'PATH',
+    'SystemRoot',
+    'ComSpec',
+    'PATHEXT',
+    'LANG',
+    'LC_ALL',
+    'CI',
+    'WINDIR',
+    'OS',
+    'ProgramFiles',
+    'ProgramFiles(x86)',
+    'CommonProgramFiles',
+    'NUMBER_OF_PROCESSORS',
+    'PROCESSOR_ARCHITECTURE',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'NO_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'no_proxy',
+  ]
   const tmpDir = path.join(homeDir, '.tmp')
+  const cargoHome =
+    process.env.CARGO_HOME || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.cargo') : '')
+  const rustupHome =
+    process.env.RUSTUP_HOME || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.rustup') : '')
   return {
     ...Object.fromEntries(allowed.flatMap((key) => (process.env[key] ? [[key, process.env[key]]] : []))),
+    ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
+    ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
     ...(extra ?? {}),
     HOME: homeDir,
     USERPROFILE: homeDir,
@@ -67,6 +96,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       const child = spawn(input.command, {
         cwd: path.resolve(input.workspacePath),
         shell: true,
+        detached: process.platform !== 'win32',
         env: buildLocalEnv(handle.homeDir, input.env),
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -95,7 +125,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
 
       const onAbort = () => {
         stderr += '\ncommand aborted'
-        child.kill('SIGKILL')
+        killProcessTree(child)
         finish(null)
       }
 
@@ -126,7 +156,7 @@ export class LocalProcessSandboxProvider implements SandboxProvider {
       child.on('close', (code) => finish(code))
       const timer = setTimeout(() => {
         stderr += `\ncommand timed out after ${input.timeoutMs}ms`
-        child.kill('SIGKILL')
+        killProcessTree(child)
         finish(null)
       }, input.timeoutMs)
     })

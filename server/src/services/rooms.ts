@@ -188,16 +188,12 @@ export async function listRooms(deps: Deps, projectId: string, userId: string): 
   }
 
   const recentMessages = await deps.db
-    .select()
+    .selectDistinctOn([roomMessages.roomId])
     .from(roomMessages)
     .where(inArray(roomMessages.roomId, roomIds))
-    .orderBy(desc(roomMessages.createdAt))
-    .limit(roomIds.length * 4)
+    .orderBy(roomMessages.roomId, desc(roomMessages.createdAt))
 
-  const latestByRoom = new Map<string, RoomMessageRow>()
-  for (const msg of recentMessages) {
-    if (!latestByRoom.has(msg.roomId)) latestByRoom.set(msg.roomId, msg)
-  }
+  const latestByRoom = new Map(recentMessages.map((msg) => [msg.roomId, msg]))
 
   const userIds = [...new Set([...latestByRoom.values()].map((m) => m.authorUserId).filter((v): v is string => Boolean(v)))]
   const botIds = [...new Set([...latestByRoom.values()].map((m) => m.authorBotId).filter((v): v is string => Boolean(v)))]
@@ -296,6 +292,31 @@ export async function createRoom(
     return created
   }
 
+  const botIds =
+    input.botIds && input.botIds.length > 0
+      ? [...new Set(input.botIds)]
+      : (
+          await deps.db
+            .select({ id: bots.id })
+            .from(bots)
+            .where(and(eq(bots.projectId, projectId), eq(bots.status, 'active')))
+        ).map((row) => row.id)
+
+  if (input.defaultBotId) {
+    const [defaultBot] = await deps.db
+      .select({ id: bots.id })
+      .from(bots)
+      .where(and(eq(bots.projectId, projectId), eq(bots.id, input.defaultBotId)))
+    if (!defaultBot) throw conflict('指定的默认 Bot 不属于当前项目')
+  }
+  if (input.botIds && input.botIds.length > 0) {
+    const validBots = await deps.db
+      .select({ id: bots.id })
+      .from(bots)
+      .where(and(eq(bots.projectId, projectId), inArray(bots.id, botIds)))
+    if (validBots.length !== botIds.length) throw conflict('存在不属于当前项目的 Bot')
+  }
+
   const name = input.name?.trim()
   if (!name) throw conflict('房间名称不能为空')
   const id = newId()
@@ -315,16 +336,6 @@ export async function createRoom(
     })
     .returning()
   if (!created) throw new Error('createRoom returned no row')
-
-  const botIds =
-    input.botIds && input.botIds.length > 0
-      ? input.botIds
-      : (
-          await deps.db
-            .select({ id: bots.id })
-            .from(bots)
-            .where(and(eq(bots.projectId, projectId), eq(bots.status, 'active')))
-        ).map((row) => row.id)
 
   for (const botId of botIds) {
     await deps.db.insert(roomBots).values({ id: newId(), roomId: created.id, botId, joinedAt: at }).onConflictDoNothing()
@@ -356,6 +367,18 @@ export async function updateRoom(
   if (!existing) throw notFound('房间不存在')
 
   const at = deps.now()
+  let nextBotIds: string[] | undefined
+  if (input.botIds !== undefined) {
+    nextBotIds = [...new Set(input.botIds)]
+    if (nextBotIds.length > 0) {
+      const validBots = await deps.db
+        .select({ id: bots.id })
+        .from(bots)
+        .where(and(eq(bots.projectId, projectId), inArray(bots.id, nextBotIds)))
+      if (validBots.length !== nextBotIds.length) throw conflict('存在不属于当前项目的 Bot')
+    }
+  }
+
   const patch: Partial<typeof rooms.$inferInsert> = { updatedAt: at }
   if (input.name !== undefined) patch.name = input.name.trim() || existing.name
   if (input.topic !== undefined) patch.topic = input.topic
@@ -363,9 +386,9 @@ export async function updateRoom(
   if (input.status !== undefined) patch.status = input.status
 
   const [updated] = await deps.db.update(rooms).set(patch).where(eq(rooms.id, roomId)).returning()
-  if (input.botIds !== undefined) {
+  if (nextBotIds !== undefined) {
     await deps.db.delete(roomBots).where(eq(roomBots.roomId, roomId))
-    for (const botId of input.botIds) {
+    for (const botId of nextBotIds) {
       await deps.db.insert(roomBots).values({ id: newId(), roomId, botId, joinedAt: at }).onConflictDoNothing()
     }
   }
@@ -412,13 +435,17 @@ export async function listRoomMessages(
   deps: Deps,
   projectId: string,
   roomId: string,
+  actor: { id: string; isAdmin: boolean },
   limit = 100,
 ): Promise<HydratedRoomMessage[]> {
   const [room] = await deps.db
-    .select({ id: rooms.id })
+    .select({ id: rooms.id, kind: rooms.kind, dmUserId: rooms.dmUserId })
     .from(rooms)
     .where(and(eq(rooms.projectId, projectId), eq(rooms.id, roomId)))
   if (!room) throw notFound('房间不存在')
+  if (room.kind === 'dm' && room.dmUserId !== actor.id && !actor.isAdmin) {
+    throw notFound('房间不存在')
+  }
 
   const rows = await deps.db
     .select()
@@ -529,6 +556,9 @@ export async function postRoomMessage(
     .from(rooms)
     .where(and(eq(rooms.projectId, projectId), eq(rooms.id, roomId)))
   if (!room) throw notFound('房间不存在')
+  if (room.kind === 'dm' && room.dmUserId !== actor.id && !actor.isAdmin) {
+    throw notFound('房间不存在')
+  }
 
   const content = input.content.trim()
   if (!content) throw conflict('消息内容不能为空')

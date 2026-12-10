@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { api, ApiError, type ArtifactItem, type LocalFsInspectResult, type McpServer } from '../../api'
-import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, Icon, Modal, Spinner, useAsync, useToast } from '../../components'
+import { Badge, Button, Card, ConfirmButton, EmptyState, ErrorNotice, ErrorState, Icon, Modal, Select, Spinner, useAsync, useToast } from '../../components'
 import { getDesktopBridge } from '../../desktop'
 import { relativeTime } from '../../format'
 import { canMaintain, isOwner, type ProjectTabProps } from './types'
@@ -240,8 +240,10 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
           接入外部 MCP 工具（如 Linear、Notion、Sentry、数据库只读查询、Slack 等）。点击「发现工具」后，项目内所有启用中的 Bot 会自动挂载对应工具，并遵守「Suggest, don&apos;t send」风险审批策略。
         </p>
 
-        {mcpState.loading ? (
+        {mcpState.loading && !mcpState.data ? (
           <Spinner label="加载 MCP 服务器…" />
+        ) : mcpState.error && !mcpState.data ? (
+          <ErrorState message={mcpState.error} onRetry={mcpState.reload} />
         ) : servers.length === 0 ? (
           <EmptyState
             title="还没有接入 MCP 服务器"
@@ -311,8 +313,10 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
       </Card>
 
       <Card title="沙箱与浏览器产物（Screenshots & Artifacts）">
-        {artifactsState.loading ? (
+        {artifactsState.loading && !artifactsState.data ? (
           <Spinner label="加载产物…" />
+        ) : artifactsState.error && !artifactsState.data ? (
+          <ErrorState message={artifactsState.error} onRetry={artifactsState.reload} />
         ) : artifacts.length === 0 ? (
           <EmptyState
             title="暂无浏览器截图或沙箱产物"
@@ -328,7 +332,7 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
                   key={item.id}
                   href={url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="bot-card"
                   style={{ textDecoration: 'none', color: 'inherit' }}
                 >
@@ -352,7 +356,7 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
         )}
       </Card>
 
-      <Modal open={createOpen} title="添加 MCP 工具服务器" onClose={() => setCreateOpen(false)}>
+      <Modal open={createOpen} title="添加 MCP 工具服务器" onClose={() => !saving && setCreateOpen(false)}>
         <div className="form-stack">
           <label className="field">
             <span className="field__label">名称（唯一标识，如 linear / sentry / docs）</span>
@@ -360,15 +364,16 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
           </label>
           <label className="field">
             <span className="field__label">传输方式</span>
-            <select
-              className="input"
+            <Select
+              ariaLabel="传输方式"
               value={transport}
-              onChange={(e) => setTransport(e.target.value as McpServer['transport'])}
-            >
-              <option value="streamable_http">Streamable HTTP</option>
-              <option value="sse">SSE</option>
-              <option value="stdio">本地 Stdio 进程</option>
-            </select>
+              onChange={(value) => setTransport(value as McpServer['transport'])}
+              options={[
+                { value: 'streamable_http', label: 'Streamable HTTP' },
+                { value: 'sse', label: 'SSE' },
+                { value: 'stdio', label: '本地 Stdio 进程' },
+              ]}
+            />
           </label>
           <label className="field">
             <span className="field__label">{transport === 'stdio' ? '可执行命令（如 npx / node）' : '服务 Endpoint URL'}</span>
@@ -392,20 +397,22 @@ export function ConnectorsTab({ project, role, refresh, onNavigate }: ProjectTab
           ) : null}
           <label className="field">
             <span className="field__label">默认审批策略</span>
-            <select
-              className="input"
+            <Select
+              ariaLabel="默认审批策略"
               value={policy}
-              onChange={(e) => setPolicy(e.target.value as McpServer['defaultToolPolicy'])}
-            >
-              <option value="confirm">写入/外发需人工确认（推荐）</option>
-              <option value="confirm_all">所有工具均需人工确认</option>
-              <option value="allow">全部自动放行</option>
-              <option value="deny">禁用调用</option>
-            </select>
+              onChange={(value) => setPolicy(value as McpServer['defaultToolPolicy'])}
+              options={[
+                { value: 'confirm', label: '写入/外发需人工确认（推荐）' },
+                { value: 'confirm_all', label: '所有工具均需人工确认' },
+                { value: 'allow', label: '全部自动放行' },
+                { value: 'deny', label: '禁用调用' },
+              ]}
+            />
           </label>
+          <ErrorNotice message={error} />
           <div className="form-actions">
-            <Button variant="subtle" onClick={() => setCreateOpen(false)}>取消</Button>
-            <Button variant="primary" loading={saving} disabled={!name.trim() || !endpointOrCmd.trim()} onClick={createServer}>
+            <Button type="button" variant="subtle" onClick={() => setCreateOpen(false)} disabled={saving}>取消</Button>
+            <Button type="button" variant="primary" loading={saving} disabled={!name.trim() || !endpointOrCmd.trim()} onClick={createServer}>
               保存连接器
             </Button>
           </div>
